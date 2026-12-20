@@ -49,7 +49,7 @@ system short (SK < 0)  →  CEN = max(CEB, day-ahead)
 
 So a book that is long while the system is short gets paid above the day-ahead
 price, and a book that is short while the system is long buys back below it.
-Being out of balance is not automatically a loss — being out of balance *in the
+Being out of balance is not automatically a loss, being out of balance *in the
 same direction as the system* is. That asymmetry is the whole incentive, and it
 means closing a position intraday is a decision rather than a reflex: the
 spread and fees are certain, the imbalance outcome is not.
@@ -173,7 +173,7 @@ settlement systems.
 
 ## Security Note
 
-`npm audit` currently reports a moderate advisory through `next -> postcss`.
-The suggested `npm audit fix --force` would downgrade Next.js to `9.3.3`, which
-is a breaking and unsafe remediation for this app. Keep Next.js updated and
-re-run audit when a compatible patched release is available.
+Keep `next` and its transitive dependencies updated and run `npm audit`
+regularly to check for newly published advisories. Avoid running
+`npm audit fix --force` blindly, as it can propose breaking major downgrades;
+prefer targeted version bumps or scoped overrides instead.
