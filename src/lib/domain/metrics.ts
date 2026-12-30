@@ -1,10 +1,12 @@
 import {
   evaluateContractPrice,
   evaluateContractVolume,
+  settleContractsForPeriod,
+  openingBook,
 } from "./contracts";
 import {
   GATE_CLOSURE_LEAD_PERIODS,
-  buildKnownMarketTape,
+  POSITION_LIMIT_MWH,
   buildKnownPeriodView,
   buildScenarioCalibrationReport,
 } from "./markets";
@@ -12,6 +14,7 @@ import { aggregateSettlements, settlePeriod, settlePortfolio } from "./settlemen
 import type {
   Contract,
   DashboardMetrics,
+  DashboardSeriesPoint,
   MarketTrade,
   PeriodSettlement,
   PnlWaterfallEntry,
@@ -19,8 +22,6 @@ import type {
   Scenario,
   SignedContractMetric,
 } from "./types";
-
-const MAX_POSITION_LIMIT_MWH = 150;
 
 function clampPeriodIndex(index: number, scenario: Scenario): number {
   return Math.min(Math.max(index, 0), scenario.periods.length - 1);
@@ -84,7 +85,6 @@ function buildSignedContracts(
   currentPeriod: number
 ): SignedContractMetric[] {
   const safeCurrentPeriod = clampPeriodIndex(currentPeriod, scenario);
-  const markPeriod = scenario.periods[safeCurrentPeriod];
 
   return contracts.map((contract) => {
     const activePeriods = scenario.periods.filter(
@@ -100,14 +100,22 @@ function buildSignedContracts(
     }, 0);
     const averagePrice = volumeMwh > 0 ? weightedPrice / volumeMwh : 0;
     const mtmSign = contract.side === "buy" ? 1 : -1;
-    const mtmPln = volumeMwh * (markPeriod.rdnPrice - averagePrice) * mtmSign;
+    // Each quarter is marked against its own day-ahead price. Marking the whole
+    // day at one quarter's price made the value swing with the clock.
+    const mtmPln = activePeriods.reduce((total, period) => {
+      const volume = evaluateContractVolume(contract, period, "forecast");
+      return (
+        total +
+        volume * (period.rdnPrice - evaluateContractPrice(contract, period)) * mtmSign
+      );
+    }, 0);
 
     return {
       id: contract.id,
       counterparty: contract.counterparty,
       product: productLabel(contract),
       deliveryPeriod: `${scenario.periods[contract.deliveryStart]?.label ?? "00:00"}-${
-        scenario.periods[contract.deliveryEnd]?.label ?? "23:45"
+        scenario.periods[contract.deliveryEnd + 1]?.label ?? "24:00"
       }`,
       volumeMwh: round(volumeMwh, 1),
       pricePlnMwh: round(averagePrice, 2),
@@ -121,17 +129,30 @@ export function buildPnlWaterfall(settlement: {
   contractPnl: number;
   marketPnl: number;
   imbalancePnl: number;
-  serviceFees: number;
   transactionFees: number;
   totalPnl: number;
 }): PnlWaterfallEntry[] {
+  // Service fees are what customers pay this company, so they stay with the
+  // contracts. The market result already includes the trading fee, which is
+  // taken back out here to be shown once, in its own bar.
   return [
-    { name: "Contract\nPnL", value: settlement.contractPnl, kind: "component" },
-    { name: "Market\nPnL", value: settlement.marketPnl, kind: "component" },
-    { name: "Imbalance\nPnL", value: settlement.imbalancePnl, kind: "component" },
-    { name: "Service\nFees", value: settlement.serviceFees, kind: "component" },
-    { name: "Tx\nFees", value: -settlement.transactionFees, kind: "component" },
-    { name: "Total\nPnL", value: settlement.totalPnl, kind: "total" },
+    {
+      name: "Contracts",
+      value: round(settlement.contractPnl),
+      kind: "component",
+    },
+    {
+      name: "Market",
+      value: round(settlement.marketPnl + settlement.transactionFees),
+      kind: "component",
+    },
+    { name: "Imbalance", value: settlement.imbalancePnl, kind: "component" },
+    {
+      name: "Fees",
+      value: round(-settlement.transactionFees),
+      kind: "component",
+    },
+    { name: "Total", value: settlement.totalPnl, kind: "total" },
   ];
 }
 
@@ -163,29 +184,21 @@ export function buildRiskAlerts(
       period.imbalancePrice > calibration.priceSpikeThreshold ||
       scenario.periods[period.periodIndex].intradayAsk > calibration.priceSpikeThreshold
   );
-  const currentPeriodSnapshot = scenario.periods[safeCurrentPeriod];
-  const loadDeviation =
-    currentPeriodSnapshot.forecastLoad > 0
-      ? ((currentPeriodSnapshot.actualLoad - currentPeriodSnapshot.forecastLoad) /
-          currentPeriodSnapshot.forecastLoad) *
-        100
-      : 0;
-  const generationDeviation =
-    currentPeriodSnapshot.forecastGeneration > 0
-      ? ((currentPeriodSnapshot.actualGeneration - currentPeriodSnapshot.forecastGeneration) /
-          currentPeriodSnapshot.forecastGeneration) *
-        100
-      : 0;
+  const current = metrics.projectedSettlement.periods[safeCurrentPeriod];
+  const missPercent = (actual: number, forecast: number) =>
+    forecast > 0 ? ((actual - forecast) / forecast) * 100 : 0;
+  const loadDeviation = missPercent(current.actualLoad, current.forecastLoad);
+  const generationDeviation = missPercent(current.actualGeneration, current.forecastGeneration);
   const positionUtilization =
     Math.abs(metrics.currentPositionMwh) / metrics.maxPositionLimitMwh;
 
   return [
     {
       id: "imbalance-risk",
-      title: "Imbalance Risk",
+      title: "Open position",
       description: riskPeriod
-        ? `${riskPeriod.label}: projected ${riskPeriod.imbalanceMwh.toFixed(1)} MWh open position`
-        : "No projected imbalance in the active horizon",
+        ? `Largest in the next 3 hours is ${riskPeriod.imbalanceMwh.toFixed(1)} MWh, at ${riskPeriod.label}.`
+        : "Nothing open in the next 3 hours.",
       timeLabel: now,
       tone:
         riskPeriod && Math.abs(riskPeriod.imbalanceMwh) > 18
@@ -196,35 +209,37 @@ export function buildRiskAlerts(
     },
     {
       id: "position-limit",
-      title: "Position Limit",
-      description: `${(positionUtilization * 100).toFixed(1)}% of ${metrics.maxPositionLimitMwh} MWh limit`,
+      title: "Position limit",
+      description: `This quarter uses ${(positionUtilization * 100).toFixed(0)}% of the ${metrics.maxPositionLimitMwh} MWh limit.`,
       timeLabel: now,
       tone:
         positionUtilization > 0.9 ? "danger" : positionUtilization > 0.75 ? "warning" : "info",
     },
     {
       id: "gate-closure",
-      title: "Gate Closure",
+      title: "Gate closure",
       description:
         safeCurrentPeriod >= scenario.periods.length - 1
-          ? "Trading day closed"
-          : `Next tradable delivery starts after ${scenario.periods[safeCurrentPeriod].label}`,
+          ? "The day is over."
+          : `Trading closes an hour before delivery. First open delivery is ${
+              getTradablePeriods(scenario, safeCurrentPeriod)[0]?.label ?? "tomorrow"
+            }.`,
       timeLabel: now,
       tone: safeCurrentPeriod >= scenario.periods.length - 2 ? "warning" : "info",
     },
     {
       id: "price-spike",
-      title: "Price Spike",
+      title: "Price spike",
       description: priceSpike
-        ? `${priceSpike.label}: imbalance price ${priceSpike.imbalancePrice.toFixed(0)} ${priceUnit}`
-        : `No >${calibration.priceSpikeThreshold.toFixed(0)} ${priceUnit} spike in the next 3 hours`,
+        ? `Imbalance price near ${priceSpike.imbalancePrice.toFixed(0)} ${priceUnit} expected at ${priceSpike.label}.`
+        : `Nothing above ${calibration.priceSpikeThreshold.toFixed(0)} ${priceUnit} expected in the next 3 hours.`,
       timeLabel: now,
       tone: priceSpike ? "warning" : "info",
     },
     {
       id: "forecast-deviation",
-      title: "Forecast Deviation",
-      description: `Load ${loadDeviation.toFixed(1)}%, generation ${generationDeviation.toFixed(1)}% vs forecast`,
+      title: "Forecast miss",
+      description: `Demand is ${loadDeviation.toFixed(1)}% and generation ${generationDeviation.toFixed(1)}% off the forecast.`,
       timeLabel: now,
       tone:
         Math.max(Math.abs(loadDeviation), Math.abs(generationDeviation)) > 12
@@ -234,6 +249,23 @@ export function buildRiskAlerts(
             : "info",
     },
   ];
+}
+
+/** Forecast and metered volumes of this book, not of the whole scenario. */
+function buildBookSeries(
+  scenario: Scenario,
+  contracts: Contract[],
+  currentPeriod: number,
+  key: "loadMwh" | "generationMwh"
+): DashboardSeriesPoint[] {
+  return scenario.periods.map((period) => ({
+    label: period.label,
+    forecast: round(settleContractsForPeriod(period, contracts, "forecast")[key]),
+    actual:
+      period.index <= currentPeriod
+        ? round(settleContractsForPeriod(period, contracts, "actual")[key])
+        : null,
+  }));
 }
 
 export function getTradablePeriods(scenario: Scenario, currentPeriod: number) {
@@ -255,7 +287,6 @@ export function buildDashboardMetrics(
   const safeCurrentPeriod = clampPeriodIndex(currentPeriod, scenario);
   const realizedPeriods = scenario.periods.slice(0, safeCurrentPeriod + 1);
   const realizedSettlement = settlePortfolio(realizedPeriods, contracts, trades);
-  const knownMarketTape = buildKnownMarketTape(scenario, safeCurrentPeriod);
   const projectedSettlement = buildProjectedSettlement(
     scenario,
     contracts,
@@ -267,7 +298,7 @@ export function buildDashboardMetrics(
     projectedSettlement.periods[safeCurrentPeriod] ?? projectedSettlement.periods.at(-1);
   const signedContracts = buildSignedContracts(scenario, contracts, safeCurrentPeriod);
   const baseMetrics = {
-    maxPositionLimitMwh: MAX_POSITION_LIMIT_MWH,
+    maxPositionLimitMwh: POSITION_LIMIT_MWH,
     currentPositionMwh: currentSettlement?.imbalanceMwh ?? 0,
     currentContractedMwh: currentSettlement?.contractedPosition ?? 0,
     currentMarketMwh: currentSettlement?.marketPosition ?? 0,
@@ -279,19 +310,11 @@ export function buildDashboardMetrics(
       label: period.label,
       portfolio: period.periodIndex <= safeCurrentPeriod ? period.imbalanceMwh : null,
       projected: period.periodIndex >= safeCurrentPeriod ? period.imbalanceMwh : null,
-      upper: MAX_POSITION_LIMIT_MWH,
-      lower: -MAX_POSITION_LIMIT_MWH,
+      upper: POSITION_LIMIT_MWH,
+      lower: -POSITION_LIMIT_MWH,
     })),
-    loadSeries: knownMarketTape.map((period) => ({
-      label: period.label,
-      forecast: period.forecastLoad,
-      actual: period.actualLoad,
-    })),
-    generationSeries: knownMarketTape.map((period) => ({
-      label: period.label,
-      forecast: period.forecastGeneration,
-      actual: period.actualGeneration,
-    })),
+    loadSeries: buildBookSeries(scenario, contracts, safeCurrentPeriod, "loadMwh"),
+    generationSeries: buildBookSeries(scenario, contracts, safeCurrentPeriod, "generationMwh"),
     pnlWaterfall: buildPnlWaterfall(projectedSettlement),
     riskAlerts: [] as RiskAlert[],
     signedContracts,
@@ -301,4 +324,35 @@ export function buildDashboardMetrics(
     ...baseMetrics,
     riskAlerts: buildRiskAlerts(baseMetrics, scenario, safeCurrentPeriod),
   };
+}
+
+export interface DayScore {
+  /** Result with the player's trades and contracts. */
+  resultPln: number;
+  /** Result of leaving the opening book alone. */
+  baselinePln: number;
+  /** What the player's decisions added on top of the baseline. */
+  valueAddedPln: number;
+}
+
+/**
+ * The day's total depends mostly on the weather and the opening book, which the
+ * player does not control. The score is the part they do: the result compared
+ * with leaving the same book alone, over the periods settled so far.
+ */
+export function buildDayScore(
+  scenario: Scenario,
+  contracts: Contract[],
+  trades: MarketTrade[],
+  currentPeriod: number
+): DayScore {
+  const settledPeriods = scenario.periods.slice(0, clampPeriodIndex(currentPeriod, scenario) + 1);
+  const resultPln = settlePortfolio(settledPeriods, contracts, trades).totalPnl;
+  const baselinePln = settlePortfolio(
+    settledPeriods,
+    openingBook(contracts),
+    trades.filter((trade) => trade.actor === "scenario")
+  ).totalPnl;
+
+  return { resultPln, baselinePln, valueAddedPln: round(resultPln - baselinePln) };
 }

@@ -3,7 +3,13 @@ import {
   type DecisionLogEntry,
   type StrategyDuelInsight,
 } from "./decisions";
-import { buildKnownPeriodView, getScenarioSetupTrades } from "./markets";
+import {
+  buildKnownPeriodView,
+  getScenarioSetupTrades,
+  getTransactionFeePlnMwh,
+} from "./markets";
+import { openingBook } from "./contracts";
+import { formatCurrency } from "./format";
 import { settlePeriod } from "./settlement";
 import type { Contract, CurrencyCode, MarketTrade, PeriodSettlement, Scenario } from "./types";
 
@@ -12,7 +18,8 @@ export type ReplayTimelineKind =
   | "bot-edge"
   | "imbalance-leak"
   | "good-hedge"
-  | "human-edge";
+  | "human-edge"
+  | "signed-contract";
 
 export type ReplayTone = "positive" | "warning" | "negative" | "neutral";
 
@@ -35,6 +42,8 @@ export interface ReplayTimelineEvent {
   pnlImpact: number;
   riskImpactMwh: number;
   tone: ReplayTone;
+  /** The price jumped in a way no forecast showed, so the result was luck. */
+  isPriceJump?: boolean;
 }
 
 export interface ReplayPeriodInsight {
@@ -49,9 +58,15 @@ export interface ReplayPeriodInsight {
   manualMarketPosition: number;
   scriptMarketPosition?: number;
   baselineMarketPosition: number;
+  /** Script minus player, on trades alone. Signed contracts are left out. */
   pnlGapToScript?: number;
   pnlGapToBaseline: number;
-  imbalanceCost: number;
+  /** What contracts signed during the day added in this period. */
+  signedContractPnl: number;
+  /** Open position the player's trades would leave on the opening book. */
+  tradedImbalanceMwh: number;
+  /** What the open position earned (or lost) against the day-ahead price. */
+  imbalanceResult: number;
   manualTradeCount: number;
   scriptTradeCount: number;
   recommendation: string;
@@ -123,30 +138,30 @@ function tradesForPeriod(
 
 function recommendationForInsight(insight: {
   pnlGapToScript?: number;
-  manualImbalanceMwh: number;
+  tradedImbalanceMwh: number;
   scriptImbalanceMwh?: number;
   pnlGapToBaseline: number;
 }): string {
   if ((insight.pnlGapToScript ?? 0) > 100) {
-    const scriptRisk = Math.abs(insight.scriptImbalanceMwh ?? insight.manualImbalanceMwh);
-    const manualRisk = Math.abs(insight.manualImbalanceMwh);
+    const scriptRisk = Math.abs(insight.scriptImbalanceMwh ?? insight.tradedImbalanceMwh);
+    const manualRisk = Math.abs(insight.tradedImbalanceMwh);
 
     if (scriptRisk < manualRisk) {
-      return "Close the exposure earlier when RDB beats expected imbalance settlement.";
+      return "The script closed more of this position. The system outlook was against your side.";
     }
 
-    return "Use the script period as a price benchmark before submitting a manual order.";
+    return "The script stayed more open here. The system outlook was on its side.";
   }
 
   if (insight.pnlGapToBaseline > 100) {
-    return "The manual hedge added value versus the locked day-ahead baseline.";
+    return "Your trade paid better than leaving the opening book alone.";
   }
 
-  if (Math.abs(insight.manualImbalanceMwh) > 8) {
-    return "Reduce absolute imbalance before gate closure or accept a high settlement swing.";
+  if (insight.pnlGapToBaseline < -100) {
+    return "Leaving the position alone would have paid better this time.";
   }
 
-  return "Keep the position inside the operating buffer.";
+  return "Nothing much was at stake in this period.";
 }
 
 export function buildReplayPeriodInsights({
@@ -160,6 +175,9 @@ export function buildReplayPeriodInsights({
   const setupTrades = getScenarioSetupTrades(manualTrades);
   const scriptTape = [...setupTrades, ...scriptTrades];
   const hasScript = scriptTrades.length > 0;
+  // Contracts signed during the day are the player's doing, so they are not
+  // part of "doing nothing". The day score draws the line in the same place.
+  const openingContracts = openingBook(contracts);
 
   return scenario.periods.slice(0, visibleCurrentPeriod + 1).map((period) => {
     const manual = replaySettlementForPeriod(
@@ -169,9 +187,16 @@ export function buildReplayPeriodInsights({
       visibleCurrentPeriod,
       period.index
     );
+    const tradesOnly = replaySettlementForPeriod(
+      scenario,
+      openingContracts,
+      manualTrades,
+      visibleCurrentPeriod,
+      period.index
+    );
     const baseline = replaySettlementForPeriod(
       scenario,
-      contracts,
+      openingContracts,
       setupTrades,
       visibleCurrentPeriod,
       period.index
@@ -179,13 +204,13 @@ export function buildReplayPeriodInsights({
     const script = hasScript
       ? replaySettlementForPeriod(
           scenario,
-          contracts,
+          openingContracts,
           scriptTape,
           visibleCurrentPeriod,
           period.index
         )
       : undefined;
-    const pnlGapToScript = script ? round(script.periodPnl - manual.periodPnl) : undefined;
+    const pnlGapToScript = script ? round(script.periodPnl - tradesOnly.periodPnl) : undefined;
     const insight = {
       periodIndex: period.index,
       label: period.label,
@@ -200,7 +225,11 @@ export function buildReplayPeriodInsights({
       baselineMarketPosition: baseline.marketPosition,
       pnlGapToScript,
       pnlGapToBaseline: round(manual.periodPnl - baseline.periodPnl),
-      imbalanceCost: manual.imbalancePnl,
+      signedContractPnl: round(manual.periodPnl - tradesOnly.periodPnl),
+      tradedImbalanceMwh: tradesOnly.imbalanceMwh,
+      imbalanceResult: round(
+        manual.imbalanceMwh * (manual.imbalancePrice - period.rdnPrice)
+      ),
       manualTradeCount: tradesForPeriod(manualTrades, period.index, "manual").length,
       scriptTradeCount: tradesForPeriod(scriptTrades, period.index).length,
       recommendation: "",
@@ -213,58 +242,59 @@ export function buildReplayPeriodInsights({
   });
 }
 
-function eventToneFromDecision(entry: DecisionLogEntry): ReplayTone {
-  if (entry.tone === "positive") {
-    return "positive";
+/**
+ * What an executed order was worth in the end: the same volume left open would
+ * have settled at the imbalance price.
+ */
+export function realizedDecisionPnl(entry: DecisionLogEntry, scenario: Scenario): number {
+  if (!entry.accepted || entry.executionPrice === undefined) {
+    return 0;
   }
 
-  if (entry.tone === "warning") {
-    return "warning";
+  const { imbalancePrice } = scenario.periods[entry.periodIndex];
+  const margin =
+    entry.side === "buy"
+      ? imbalancePrice - entry.executionPrice
+      : entry.executionPrice - imbalancePrice;
+
+  return round(entry.volumeMwh * (margin - getTransactionFeePlnMwh()));
+}
+
+/** Separates the quality of the decision from the luck of the outcome. */
+function decisionTitle(entry: DecisionLogEntry, realizedPnl: number): string {
+  if (!entry.accepted) {
+    return "Order rejected";
   }
 
-  if (entry.tone === "negative") {
-    return "negative";
+  if (entry.pnlImpact > 0) {
+    return realizedPnl >= 0 ? "Good call" : "Good call, bad luck";
   }
 
-  return "neutral";
+  return realizedPnl >= 0 ? "Lucky trade" : "Costly trade";
 }
 
 function decisionEvents(
   decisionLog: DecisionLogEntry[],
-  currentPeriod: number
+  currentPeriod: number,
+  scenario: Scenario
 ): ReplayTimelineEvent[] {
   return decisionLog
     .filter((entry) => entry.periodIndex <= currentPeriod)
-    .map((entry) => ({
-      id: `decision-${entry.id}`,
-      periodIndex: entry.periodIndex,
-      label: entry.label,
-      kind:
-        entry.accepted && entry.pnlImpact > 0 && entry.imbalanceReductionMwh > 0
-          ? "good-hedge"
-          : "manual-decision",
-      title: entry.title,
-      description: entry.summary,
-      pnlImpact: entry.pnlImpact,
-      riskImpactMwh: entry.imbalanceReductionMwh,
-      tone: eventToneFromDecision(entry),
-    }));
-}
+    .map((entry) => {
+      const realizedPnl = realizedDecisionPnl(entry, scenario);
 
-function botEdgeTitle(category: StrategyDuelInsight["category"]): string {
-  if (category === "wrong-side") {
-    return "Wrong side";
-  }
-
-  if (category === "too-late") {
-    return "Too late";
-  }
-
-  if (category === "too-much-volume") {
-    return "Oversize hedge";
-  }
-
-  return "Missed trade";
+      return {
+        id: `decision-${entry.id}`,
+        periodIndex: entry.periodIndex,
+        label: entry.label,
+        kind: entry.accepted && realizedPnl > 0 ? "good-hedge" : "manual-decision",
+        title: decisionTitle(entry, realizedPnl),
+        description: entry.summary,
+        pnlImpact: realizedPnl,
+        riskImpactMwh: entry.imbalanceReductionMwh,
+        tone: !entry.accepted || realizedPnl < 0 ? "negative" : "positive",
+      };
+    });
 }
 
 function botEdgeEvents(
@@ -287,12 +317,12 @@ function botEdgeEvents(
         periodIndex: insight.periodIndex,
         label: insight.label,
         kind: "bot-edge",
-        title: duelInsight ? botEdgeTitle(duelInsight.category) : "Script edge",
+        title: duelInsight?.title ?? "Script did better",
         description: duelInsight?.description ?? insight.recommendation,
         pnlImpact: insight.pnlGapToScript ?? 0,
         riskImpactMwh: round(
-          Math.abs(insight.manualImbalanceMwh) -
-            Math.abs(insight.scriptImbalanceMwh ?? insight.manualImbalanceMwh)
+          Math.abs(insight.tradedImbalanceMwh) -
+            Math.abs(insight.scriptImbalanceMwh ?? insight.tradedImbalanceMwh)
         ),
         tone: "warning",
       };
@@ -318,11 +348,49 @@ function humanEdgeEvents(insights: ReplayPeriodInsight[]): ReplayTimelineEvent[]
       label: insight.label,
       kind: "human-edge",
       title: "You beat the script",
-      description: insight.recommendation,
+      description: `Your ${round(Math.abs(insight.tradedImbalanceMwh), 1)} MWh open position beat the script's ${round(
+        Math.abs(insight.scriptImbalanceMwh ?? 0),
+        1
+      )} MWh.`,
       pnlImpact: Math.abs(insight.pnlGapToScript ?? 0),
       riskImpactMwh: 0,
       tone: "positive",
     }));
+}
+
+/** One line for everything the player signed, at the quarter it mattered most. */
+function signedContractEvents(
+  insights: ReplayPeriodInsight[],
+  currency: CurrencyCode
+): ReplayTimelineEvent[] {
+  const total = round(insights.reduce((sum, insight) => sum + insight.signedContractPnl, 0));
+  const largest = insights.reduce<ReplayPeriodInsight | undefined>(
+    (best, insight) =>
+      Math.abs(insight.signedContractPnl) > Math.abs(best?.signedContractPnl ?? 0)
+        ? insight
+        : best,
+    undefined
+  );
+
+  if (!largest) {
+    return [];
+  }
+
+  return [
+    {
+      id: "signed-contract",
+      periodIndex: largest.periodIndex,
+      label: largest.label,
+      kind: "signed-contract",
+      title: "Contracts you signed",
+      description: `They ${total < 0 ? "cost" : "earned"} ${formatCurrency(Math.abs(total), currency)} in all. This quarter alone ${
+        largest.signedContractPnl < 0 ? "cost" : "earned"
+      } ${formatCurrency(Math.abs(largest.signedContractPnl), currency)}.`,
+      pnlImpact: total,
+      riskImpactMwh: 0,
+      tone: total < 0 ? "negative" : "positive",
+    },
+  ];
 }
 
 function imbalanceLeakEvents(
@@ -330,26 +398,21 @@ function imbalanceLeakEvents(
   currency: CurrencyCode
 ): ReplayTimelineEvent[] {
   return insights
-    .filter((insight) => insight.imbalanceCost < -100 || Math.abs(insight.manualImbalanceMwh) > 8)
-    .sort(
-      (left, right) =>
-        Math.abs(right.manualImbalanceMwh) * Math.max(-right.imbalanceCost, 0) -
-        Math.abs(left.manualImbalanceMwh) * Math.max(-left.imbalanceCost, 0)
-    )
+    .filter((insight) => insight.imbalanceResult < -100)
+    .sort((left, right) => left.imbalanceResult - right.imbalanceResult)
     .slice(0, 5)
     .map((insight) => ({
       id: `imbalance-leak-${insight.periodIndex}`,
       periodIndex: insight.periodIndex,
       label: insight.label,
       kind: "imbalance-leak",
-      title: "Open imbalance cost",
-      description: `${round(insight.manualImbalanceMwh, 1)} MWh open position settled for ${round(
-        insight.imbalanceCost,
-        0
-      )} ${currency}.`,
-      pnlImpact: insight.imbalanceCost,
+      title: "Open position went wrong",
+      description: `${round(Math.abs(insight.manualImbalanceMwh), 1)} MWh ${
+        insight.manualImbalanceMwh > 0 ? "too much" : "short"
+      } settled ${formatCurrency(Math.abs(insight.imbalanceResult), currency)} worse than at the day-ahead price.`,
+      pnlImpact: insight.imbalanceResult,
       riskImpactMwh: -Math.abs(insight.manualImbalanceMwh),
-      tone: insight.imbalanceCost < 0 ? "negative" : "warning",
+      tone: "negative",
     }));
 }
 
@@ -368,9 +431,10 @@ export function buildReplayTimeline(input: ReplayAnalysisInput): ReplayTimelineE
   );
 
   return [
-    ...decisionEvents(input.decisionLog, visibleCurrentPeriod),
+    ...decisionEvents(input.decisionLog, visibleCurrentPeriod, input.scenario),
     ...botEdgeEvents(insights, duelInsights),
     ...humanEdgeEvents(insights),
+    ...signedContractEvents(insights, input.scenario.metadata.currency),
     ...imbalanceLeakEvents(insights, input.scenario.metadata.currency),
   ]
     .sort((left, right) => {
@@ -380,49 +444,82 @@ export function buildReplayTimeline(input: ReplayAnalysisInput): ReplayTimelineE
 
       return left.kind.localeCompare(right.kind);
     })
-    .map((event, index) => ({
-      ...event,
-      id: `${event.id}-${index}`,
-    }));
+    .map((event, index) => {
+      const period = input.scenario.periods[event.periodIndex];
+      const { isPriceJump } = period;
+
+      return {
+        ...event,
+        id: `${event.id}-${index}`,
+        isPriceJump,
+        description: isPriceJump
+          ? `${event.description} The imbalance price jumped to ${formatCurrency(period.imbalancePrice, input.scenario.metadata.currency)}, which no forecast showed.`
+          : event.description,
+      };
+    });
 }
 
 function lessonFromEvent(event: ReplayTimelineEvent): ScenarioLesson {
+  const lesson = lessonForKind(event);
+
+  return event.isPriceJump
+    ? {
+        ...lesson,
+        recommendation: "Luck, good or bad. Jumps like this come at random, so do not trade for them.",
+      }
+    : lesson;
+}
+
+function lessonForKind(event: ReplayTimelineEvent): ScenarioLesson {
   if (event.kind === "good-hedge") {
     return {
       id: `lesson-${event.id}`,
-      title: "Best hedge",
+      title: "Best trade",
       reason: event.description,
       periodIndex: event.periodIndex,
       label: event.label,
       pnlImpact: event.pnlImpact,
       tone: "positive",
-      recommendation: "Repeat this pattern: trade before gate closure when risk and price align.",
+      recommendation: "Do the same next time. Trade when the market price beats the expected imbalance price.",
     };
   }
 
   if (event.kind === "bot-edge") {
     return {
       id: `lesson-${event.id}`,
-      title: "Largest missed edge",
+      title: "Biggest missed trade",
       reason: event.description,
       periodIndex: event.periodIndex,
       label: event.label,
       pnlImpact: event.pnlImpact,
       tone: "warning",
-      recommendation: "Compare RDB execution against expected imbalance before holding risk.",
+      recommendation: "Compare the market price with the expected imbalance price before you leave a position open.",
+    };
+  }
+
+  if (event.kind === "signed-contract") {
+    return {
+      id: `lesson-${event.id}`,
+      title: event.title,
+      reason: event.description,
+      periodIndex: event.periodIndex,
+      label: event.label,
+      pnlImpact: event.pnlImpact,
+      tone: event.tone,
+      recommendation: "A contract changes every quarter it covers, so plan the trades around it first.",
     };
   }
 
   if (event.kind === "imbalance-leak") {
     return {
       id: `lesson-${event.id}`,
-      title: "Costliest imbalance",
+      title: "Costliest open position",
       reason: event.description,
       periodIndex: event.periodIndex,
       label: event.label,
       pnlImpact: event.pnlImpact,
       tone: "negative",
-      recommendation: "Cut large open MWh positions before the delivery period locks.",
+      recommendation: "When the system leans the same way as you, close the position before trading ends.",
     };
   }
 
@@ -434,12 +531,13 @@ function lessonFromEvent(event: ReplayTimelineEvent): ScenarioLesson {
     label: event.label,
     pnlImpact: event.pnlImpact,
     tone: event.tone,
-    recommendation: "Use the decision log to tune the next order size and side.",
+    recommendation: "Check whether the outlook supported the trade, or whether the result was luck.",
   };
 }
 
 function rankLessonsByImpact(events: ReplayTimelineEvent[]): ReplayTimelineEvent[] {
   return [
+    ...events.filter((event) => event.kind === "signed-contract"),
     ...events
       .filter((event) => event.kind === "imbalance-leak")
       .sort((left, right) => left.pnlImpact - right.pnlImpact)

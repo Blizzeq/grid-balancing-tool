@@ -16,7 +16,6 @@ export type ContractGranularity = "15m" | "hourly" | "block";
 export type MarketKind = "RDN" | "RDB";
 export type TradeActor = "manual" | "script" | "scenario";
 export type TradeSide = "buy" | "sell";
-export type GameMode = "manual" | "manual-with-advice" | "autopilot" | "replay";
 
 export const currencyCodeSchema = z.enum(["PLN"]);
 export type CurrencyCode = z.infer<typeof currencyCodeSchema>;
@@ -65,8 +64,18 @@ export interface PeriodSnapshot {
    * the imbalance price — not the sign of any single participant's position.
    */
   systemImbalanceMw: number;
+  /**
+   * Estimate of the system imbalance available before delivery, in MW, with the
+   * same sign convention. The early value is what is known hours ahead, the
+   * late one what is known just before gate closure. Both are expected values:
+   * the less reliable the signal, the closer it sits to zero.
+   */
+  systemOutlookEarlyMw: number;
+  systemOutlookLateMw: number;
   /** Balancing energy price (CEB) — the ex-post cost of the balancing stack. */
   balancingEnergyPrice: number;
+  /** A random jump, visible in no forecast, moved the settled price. */
+  isPriceJump: boolean;
   /**
    * Single imbalance price (cena energii niezbilansowania, CEN).
    *
@@ -90,6 +99,7 @@ export interface ScenarioDefinition {
   shortName: string;
   description: string;
   seed: number;
+  deliveryDate: string;
   difficulty: "training" | "standard" | "hard";
 }
 
@@ -99,7 +109,6 @@ export interface ScenarioMetadata {
   deliveryDate: string;
   marketArea: string;
   currency: CurrencyCode;
-  generatedAtLabel: string;
   config: ScenarioConfig;
 }
 
@@ -121,6 +130,8 @@ export interface KnownPeriodView {
   intradayBid: number;
   intradayAsk: number;
   liquidityMwh: number;
+  /** Expected system imbalance in MW, as estimated at the current period. */
+  systemOutlookMw: number;
   /** Ex-ante estimate available before delivery. */
   expectedImbalancePrice: number;
   /** Realised CEN, only once the period has settled. */
@@ -242,8 +253,14 @@ export const orderDraftSchema = z.object({
   side: z.enum(["buy", "sell"]),
   market: z.enum(["RDN", "RDB"]),
   periodIndex: z.number().int().min(0).max(95),
-  volumeMwh: z.number().positive().max(80),
-  limitPrice: z.number().min(-500).max(3000),
+  volumeMwh: z
+    .number({ error: "Enter a volume in MWh." })
+    .min(0.1, "Volume must be at least 0.1 MWh.")
+    .max(80, "Volume cannot exceed 80 MWh per order."),
+  limitPrice: z
+    .number({ error: "Enter a limit price in PLN/MWh." })
+    .min(-500, "Limit price cannot be below -500 PLN/MWh.")
+    .max(3000, "Limit price cannot be above 3000 PLN/MWh."),
 });
 
 export type OrderDraft = z.infer<typeof orderDraftSchema>;

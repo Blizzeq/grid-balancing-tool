@@ -1,232 +1,171 @@
 import { chromium } from "playwright";
 
+// Walks every mode the way a player would, on a laptop and on a phone. Fails on
+// console errors, sideways scrolling and any step that does not work.
+
 const url = process.env.SMOKE_URL ?? "http://localhost:3000";
 const channel = process.env.PLAYWRIGHT_CHANNEL ?? "chrome";
-const launchOptions = {
-  headless: true,
-};
+const viewports = [
+  { name: "desktop", width: 1280, height: 900 },
+  { name: "phone", width: 375, height: 812 },
+];
 
-if (channel !== "bundled") {
-  launchOptions.channel = channel;
-}
+const problems = [];
 
-const browser = await chromium.launch(launchOptions);
-
-const page = await browser.newPage({
-  viewport: { width: 1280, height: 900 },
-});
-
-const messages = [];
-
-page.on("pageerror", (error) => messages.push(error.message));
-page.on("console", (message) => {
-  if (message.type() === "error" || message.type() === "warning") {
-    messages.push(message.text());
-  }
-});
-
-async function expectNoHorizontalOverflow(label) {
-  const overflow = await page.evaluate(() => ({
-    clientWidth: document.documentElement.clientWidth,
-    scrollWidth: document.documentElement.scrollWidth,
-  }));
-
-  if (overflow.scrollWidth > overflow.clientWidth + 1) {
-    messages.push(
-      `${label} horizontal overflow: ${overflow.scrollWidth}px > ${overflow.clientWidth}px`
-    );
+function check(condition, problem) {
+  if (!condition) {
+    problems.push(problem);
   }
 }
 
-async function expectReadableHeading(text) {
-  const headingBox = await page.getByText(text, { exact: true }).evaluate((element) => {
-    const rect = element.getBoundingClientRect();
-
-    return {
-      height: rect.height,
-      width: rect.width,
-    };
+async function walk(browser, { name, width, height }) {
+  const page = await browser.newPage({ viewport: { width, height } });
+  page.setDefaultTimeout(10_000);
+  page.on("pageerror", (error) => problems.push(`${name}: ${error.message}`));
+  page.on("console", (message) => {
+    if (["error", "warning"].includes(message.type())) {
+      problems.push(`${name}: ${message.text()}`);
+    }
   });
 
-  if (headingBox.width < 120 || headingBox.height > 64) {
-    messages.push(
-      `${text} heading collapsed: ${headingBox.width.toFixed(1)}x${headingBox.height.toFixed(1)}`
+  const button = (label) => page.getByRole("button", { name: label });
+
+  async function expectFits(place) {
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth
     );
+    check(overflow <= 0, `${name}: ${place} scrolls sideways by ${overflow}px`);
   }
-}
 
-/**
- * Every control in the shell has to actually do something.
- *
- * The header previously carried Help, Settings and Notifications buttons with
- * no handler attached, plus two "View all" buttons on cards that already
- * rendered their full list. They looked interactive and did nothing, which is
- * worse than not having them. This asserts the survivors open what they claim.
- */
-async function expectPanelOpens(buttonName, headingText) {
-  await page.getByRole("button", { name: buttonName }).first().click();
-  await page.getByRole("heading", { name: headingText }).waitFor({ timeout: 5000 });
-  await page.keyboard.press("Escape");
-  await page.getByRole("heading", { name: headingText }).waitFor({ state: "hidden", timeout: 5000 });
-}
-
-await page.goto(url, { waitUntil: "networkidle" });
-await expectPanelOpens(/^Help$/, "How the simulator works");
-await expectPanelOpens(/^Notifications/, "Risk & alerts");
-
-for (const orphan of ["Settings", "View all"]) {
-  if ((await page.getByRole("button", { name: orphan, exact: true }).count()) > 0) {
-    messages.push(`"${orphan}" button is back and does nothing`);
+  // Only closing is sure not to run out of money, so long games use it alone.
+  async function playRounds(count, choices = [/^Close it/, /^Leave it open/, /^Double it/]) {
+    for (let round = 0; round < count; round += 1) {
+      await button(choices[round % choices.length]).click();
+      await button(/^(Next|See|Finish)/).click();
+    }
   }
-}
 
-await expectReadableHeading("Forecast vs Actual (Generation/Load)");
-await expectReadableHeading("Signed Contracts");
-await page.locator("#sidebar-portfolio").selectOption("industrial-supply");
-await page
-  .locator("footer")
-  .getByText(/Portfolio switched to Industrial Supply Desk/)
-  .waitFor({ timeout: 5000 });
-const industrialContractCount = await page.getByText("Flex Provider").count();
-if (industrialContractCount < 1) {
-  messages.push("Expected Industrial Supply Desk portfolio contracts to include Flex Provider");
-}
-await page.getByRole("button", { name: /^Forecast$/ }).click();
-await page.getByText("Scenario editor").waitFor({ timeout: 5000 });
-await page.getByText("Calibration preview").waitFor({ timeout: 5000 });
-await page.getByLabel("Scenario seed").fill("22222");
-await page.getByRole("button", { name: /Apply scenario/ }).click();
-await page.locator("footer").getByText(/Scenario reset with seed 22222/).waitFor({ timeout: 5000 });
-await expectNoHorizontalOverflow("desktop scenario editor");
-await page.setViewportSize({ width: 390, height: 844 });
-await page.waitForTimeout(300);
-await page.getByRole("button", { name: /^Dashboard$/ }).click();
-await page.getByTestId("status-message-strip").waitFor({ timeout: 5000 });
-const mobileRiskAlertRowCount = await page.getByTestId("risk-alert-row").count();
-if (mobileRiskAlertRowCount < 5) {
-  messages.push(`Expected 5 mobile risk alert rows, found ${mobileRiskAlertRowCount}`);
-}
-const mobileDashboardContractCardCount = await page
-  .getByTestId("mobile-dashboard-contract-card")
-  .count();
-if (mobileDashboardContractCardCount < 3) {
-  messages.push(
-    `Expected mobile dashboard contract cards, found ${mobileDashboardContractCardCount}`
+  await page.goto(url, { waitUntil: "networkidle" });
+  await button(/^Close it/).click();
+  await expectFits("home");
+
+  await page.goto(`${url}/learn`, { waitUntil: "networkidle" });
+  await playRounds(6);
+  await page.getByRole("heading", { name: "That is the whole game" }).waitFor();
+  await expectFits("learn");
+
+  await page.goto(`${url}/arcade`, { waitUntil: "networkidle" });
+  await button(/Start one shift/).click();
+  await playRounds(12, [/^Close it/]);
+  await expectFits("arcade result");
+  await page.goto(`${url}/arcade`, { waitUntil: "networkidle" });
+  await button(/Start survival/).click();
+  await playRounds(2);
+  await button(/^Close it/).click();
+  await button(/^Stop here/).click();
+  await page.getByRole("heading", { name: "You stopped after round 3" }).waitFor();
+
+  await page.goto(`${url}/daily`, { waitUntil: "networkidle" });
+  await button(/Play today/).click();
+  await playRounds(2);
+  await page.reload({ waitUntil: "networkidle" });
+  await button("Go on from round 3").click();
+  await playRounds(6, [/^Close it/]);
+  await page.getByRole("heading", { name: "Done for today" }).waitFor();
+  await expectFits("daily result");
+
+  await page.goto(`${url}/desk`, { waitUntil: "networkidle" });
+  const ticket = page.locator("#order-ticket");
+  const status = page.getByTestId("status-message");
+  const openTab = (label) =>
+    page
+      .getByRole("navigation", { name: "Desk" })
+      .getByRole("button", { name: label })
+      .click();
+
+  await ticket.waitFor();
+  await expectFits("desk");
+
+  for (const [label, heading] of [
+    [/^Help/, "How the desk works"],
+    [/^Alerts/, "Alerts"],
+  ]) {
+    await button(label).click();
+    await page.getByRole("heading", { name: heading, exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog").waitFor({ state: "detached" });
+  }
+
+  // Typing a negative price key by key used to turn it into another number.
+  const price = page.getByLabel(/(Highest|Lowest) price/);
+  await price.fill("");
+  await price.pressSequentially("-120.5");
+  check((await price.inputValue()) === "-120.5", `${name}: a negative price cannot be typed`);
+
+  await button("Load 13:00 into the order").click();
+  await page.getByRole("heading", { name: "Order for 13:00" }).waitFor();
+  await ticket.getByRole("button", { name: /^(Buy|Sell) \d/ }).click();
+  await ticket.getByText(/^(Bought|Sold) .+ for 13:00/).waitFor();
+
+  await button(/Next 15 min/).click();
+  await status.getByText("11:00 is settled").waitFor();
+  await page.reload({ waitUntil: "networkidle" });
+  await ticket.waitFor();
+  check(
+    (await page.getByTestId("clock").textContent()) === "11:00",
+    `${name}: a reload loses the day`
   );
-}
-await expectNoHorizontalOverflow("mobile dashboard contract cards");
-await page.getByRole("button", { name: /^Market$/ }).click();
-const mobileMarketCardCount = await page.getByTestId("mobile-market-period-card").count();
-if (mobileMarketCardCount < 2) {
-  messages.push(`Expected mobile market cards, found ${mobileMarketCardCount}`);
-}
-await page.getByRole("button", { name: "Load ticket", exact: true }).nth(1).click();
-const selectedDeliveryText = await page
-  .getByLabel("Delivery period")
-  .evaluate((select) => select.selectedOptions[0]?.textContent?.trim());
-if (selectedDeliveryText !== "11:00 - 11:15") {
-  messages.push(`Expected delivery 11:00 - 11:15, got ${selectedDeliveryText}`);
-}
-const mobileDecisionCandidateCardCount = await page
-  .getByTestId("decision-candidate-card")
-  .count();
-if (mobileDecisionCandidateCardCount < 2) {
-  messages.push(`Expected mobile decision candidate cards, found ${mobileDecisionCandidateCardCount}`);
-}
-await expectNoHorizontalOverflow("mobile market cards");
-await page.setViewportSize({ width: 1280, height: 900 });
-await page.waitForTimeout(300);
-await page.getByRole("button", { name: /^Dashboard$/ }).click();
-await page.getByRole("button", { name: /Play simulation/ }).click();
-await page.getByRole("button", { name: /Pause simulation/ }).click();
-await page.getByRole("button", { name: /Step/ }).click();
-await page.getByText("RDB depth", { exact: true }).waitFor({ timeout: 5000 });
-await page.getByText("Spread Cost", { exact: true }).waitFor({ timeout: 5000 });
-await page.getByText("Fees", { exact: true }).first().waitFor({ timeout: 5000 });
-await page.getByRole("button", { name: /Place (Buy|Sell) Order/ }).click();
-await page.getByRole("button", { name: /^Market$/ }).click();
-await page.getByText("Decision workbench").waitFor({ timeout: 5000 });
-await page.getByText("Decision log").waitFor({ timeout: 5000 });
-await page
-  .getByTestId("decision-workbench")
-  .getByRole("button", { name: "Load", exact: true })
-  .first()
-  .click();
-await page.getByText(/^BUY .+ MWh$/).waitFor({ timeout: 5000 });
-await page.getByRole("button", { name: /Run to end/ }).click();
-await page
-  .locator("footer")
-  .getByText("Trading day closed. Final imbalance settlement is available.")
-  .waitFor({ timeout: 5000 });
-await page.getByRole("button", { name: /Strategy Duel/ }).click();
-await page.getByRole("button", { name: /Run script/ }).click();
-await page.getByText(/Run complete/).waitFor({ timeout: 5000 });
-await page.getByText("Bot edge diagnostics").waitFor({ timeout: 5000 });
-await page.getByText("Scenario report").waitFor({ timeout: 5000 });
-await page.getByRole("button", { name: /^Replay$/ }).click();
-await page.getByText("Replay timeline").waitFor({ timeout: 5000 });
-await page.getByText("Period drilldown").waitFor({ timeout: 5000 });
-await page.getByText("Lesson learned").waitFor({ timeout: 5000 });
-await page.getByText("Settlement audit").waitFor({ timeout: 5000 });
-await page.getByRole("button", { name: "Bot edge", exact: true }).click();
-await page.getByRole("button", { name: "All", exact: true }).click();
-await expectNoHorizontalOverflow("desktop replay");
-await page.setViewportSize({ width: 390, height: 844 });
-await page.waitForTimeout(300);
-const mobileReplayAuditCardCount = await page.getByTestId("mobile-replay-audit-card").count();
-if (mobileReplayAuditCardCount < 12) {
-  messages.push(`Expected mobile replay audit cards, found ${mobileReplayAuditCardCount}`);
-}
-await expectNoHorizontalOverflow("mobile replay");
-await page.getByRole("button", { name: /^Forecast$/ }).click();
-await page.getByText("Scenario editor").waitFor({ timeout: 5000 });
-await page.getByText("Calibration preview").waitFor({ timeout: 5000 });
-await expectNoHorizontalOverflow("mobile scenario editor");
-await page.getByRole("button", { name: /Strategy Duel/ }).click();
-const mobileDuelComparisonCardCount = await page.getByTestId("mobile-duel-comparison-card").count();
-if (mobileDuelComparisonCardCount < 2) {
-  messages.push(`Expected mobile duel comparison cards, found ${mobileDuelComparisonCardCount}`);
-}
-const mobileDuelInsightCardCount = await page.getByTestId("mobile-duel-insight-card").count();
-if (mobileDuelInsightCardCount < 1) {
-  messages.push(`Expected mobile duel insight cards, found ${mobileDuelInsightCardCount}`);
-}
-await expectNoHorizontalOverflow("mobile strategy duel cards");
-await page.getByRole("button", { name: /Contracts/ }).click();
-await page.getByRole("button", { name: /^Sign contract$/ }).click();
-await page.getByRole("dialog", { name: /Sign simulated contract/ }).waitFor({
-  timeout: 5000,
-});
-await page.getByText("Current net").first().waitFor({ timeout: 5000 });
-await page.getByText("PnL impact").first().waitFor({ timeout: 5000 });
-await page.getByText("Profile impact").first().waitFor({ timeout: 5000 });
-await page.getByText("Nomination").first().waitFor({ timeout: 5000 });
-await page.getByText("Penalty rule").first().waitFor({ timeout: 5000 });
-await page.getByTestId("sign-contract-peak-shaped-sell").click();
-await page
-  .getByTestId("sign-contract-peak-shaped-sell")
-  .getByText("Already signed")
-  .waitFor({ timeout: 5000 });
-await expectNoHorizontalOverflow("mobile contract drawer");
-await page.keyboard.press("Escape");
-await page.getByRole("dialog", { name: /Sign simulated contract/ }).waitFor({
-  state: "detached",
-  timeout: 5000,
-});
-const mobileContractCards = page.getByTestId("mobile-contract-card");
-const mobileContractCardCount = await mobileContractCards.count();
-if (mobileContractCardCount < 4) {
-  messages.push(`Expected at least 4 mobile contract cards, found ${mobileContractCardCount}`);
-}
-await mobileContractCards
-  .filter({ hasText: "PEAK shaped sell" })
-  .filter({ hasText: "Risk owner" })
-  .waitFor({ timeout: 5000 });
-await expectNoHorizontalOverflow("mobile contracts after signing");
 
+  await openTab("Contracts");
+  await button("Sign Daytime block sale").click();
+  await status.getByText(/Daytime block sale signed/).waitFor();
+  await expectFits("contracts");
+
+  await openTab("Scenario");
+  await page.getByLabel("Seed").fill("22222");
+  await button("Start this day").click();
+  await button("Keep trading").click();
+  await button("Start this day").click();
+  await button("Start new day").click();
+  await status.getByText(/seed 22222/).waitFor();
+
+  await openTab("Scenario");
+  await expectFits("scenario");
+  await openTab("Review");
+  await page.getByRole("heading", { name: "Nothing to review yet" }).waitFor();
+
+  // A damaged save has to start a new day, not break the page.
+  await page.evaluate(() => {
+    const key = "gridbalance-desk-v1";
+    const day = JSON.parse(sessionStorage.getItem(key));
+    sessionStorage.setItem(key, JSON.stringify({ ...day, currentPeriod: 999 }));
+  });
+  await page.reload({ waitUntil: "networkidle" });
+  await ticket.waitFor();
+  await button("End day").click();
+  await button("Settle the day").click();
+  await page.getByRole("heading", { name: "You made no trades" }).waitFor();
+  await expectFits("review");
+  await button(/^Next: /).click();
+  await page.getByRole("heading", { name: /^Order for / }).waitFor();
+  await page.close();
+}
+
+const browser = await chromium.launch({
+  headless: true,
+  ...(channel === "bundled" ? {} : { channel }),
+});
+
+await Promise.all(
+  viewports.map((viewport) =>
+    walk(browser, viewport).catch((error) => problems.push(`${viewport.name}: ${error.message}`))
+  )
+);
 await browser.close();
 
-if (messages.length > 0) {
-  console.error(messages.join("\n"));
+if (problems.length > 0) {
+  console.error(problems.join("\n"));
   process.exit(1);
 }
+
+console.log("All modes work on desktop and phone.");

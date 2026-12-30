@@ -2,25 +2,26 @@
 
 import { create } from "zustand";
 
-import { CONTRACT_TEMPLATES, createContractFromTemplate, createDefaultContracts } from "../domain/contracts";
+import { CONTRACT_TEMPLATES, createDefaultContracts, offerContract } from "../domain/contracts";
 import {
+  buildClosingOrderDraft,
   buildDecisionLogEntry,
   buildOrderImpactPreview,
+  marketableLimitPrice,
   type DecisionLogEntry,
 } from "../domain/decisions";
 import {
   GATE_CLOSURE_LEAD_PERIODS,
   buildDayAheadAuctionTrades,
-  getScenarioSetupTrades,
+  SESSION_START_PERIOD,
 } from "../domain/markets";
+import { formatCurrency } from "../domain/format";
 import { getTradablePeriods } from "../domain/metrics";
 import { getPortfolioDefinition, parsePortfolioId } from "../domain/portfolios";
 import { createDefaultScenarioConfig, createScenario } from "../domain/scenarios";
-import { runAutopilot, type StrategyRunResult } from "../domain/strategy";
 import {
   scenarioConfigSchema,
   type Contract,
-  type GameMode,
   type MarketTrade,
   type OrderDraft,
   type PortfolioDefinition,
@@ -31,24 +32,29 @@ import {
   type SimulationClockState,
 } from "../domain/types";
 
-export type AppView = "dashboard" | "contracts" | "market" | "forecast" | "duel" | "replay";
+export type AppView = "trade" | "contracts" | "scenario" | "review";
+
+/** What should be different about the next day. Empty means the same day again. */
+export interface NewDayRequest {
+  scenarioId?: ScenarioId;
+  portfolioId?: string;
+  settings?: "draft" | "default";
+}
 
 interface SimulationStore {
   activeView: AppView;
-  // Shell UI state. It lives here rather than in component state because the
-  // header controls that toggle it are rendered twice — once for the desktop
-  // status bar and once for the mobile header — and both have to drive the
-  // same panel.
   isHelpOpen: boolean;
   isAlertsOpen: boolean;
-  isSidebarCollapsed: boolean;
+  /** A new day the player asked for while the current one is still open. */
+  pendingNewDay?: NewDayRequest;
   portfolioId: PortfolioId;
   portfolio: PortfolioDefinition;
   scenarioId: ScenarioId;
   scenario: Scenario;
   scenarioConfig: ScenarioConfig;
   scenarioConfigDraft: ScenarioConfig;
-  mode: GameMode;
+  /** Whether the desk shows what it would do next. */
+  isAdviceOn: boolean;
   currentPeriod: number;
   isRunning: boolean;
   speed: number;
@@ -59,14 +65,16 @@ interface SimulationStore {
   decisionLog: DecisionLogEntry[];
   orderDraft: OrderDraft;
   statusMessage: string;
-  botResult?: StrategyRunResult;
   setView: (view: AppView) => void;
   setHelpOpen: (open: boolean) => void;
   setAlertsOpen: (open: boolean) => void;
-  toggleSidebar: () => void;
+  /** Starts a new day, after asking first when trades would be lost. */
+  requestNewDay: (request: NewDayRequest) => void;
+  confirmNewDay: () => void;
+  cancelNewDay: () => void;
   setPortfolio: (portfolioId: string) => void;
   setScenario: (scenarioId: ScenarioId) => void;
-  setMode: (mode: GameMode) => void;
+  setAdviceOn: (on: boolean) => void;
   setSelectedPeriod: (periodIndex: number) => void;
   updateScenarioConfigDraft: (draft: Partial<ScenarioConfig>) => void;
   applyScenarioConfig: () => void;
@@ -81,26 +89,11 @@ interface SimulationStore {
   step: () => void;
   runToEnd: () => void;
   resetScenario: () => void;
-  reset: () => void;
-  runBotComparison: () => void;
-}
-
-function buildInitialOrderDraft(scenario: Scenario, periodIndex: number): OrderDraft {
-  const period = scenario.periods[periodIndex] ?? scenario.periods[0];
-  const volumeMwh = Math.min(25, Math.max(1, Math.floor(period.liquidityMwh)));
-
-  return {
-    side: "buy",
-    market: "RDB",
-    periodIndex,
-    volumeMwh,
-    limitPrice: Math.ceil(period.intradayAsk + 8),
-  };
 }
 
 function buildInitialClock(): SimulationClockState {
   return {
-    currentPeriod: 43,
+    currentPeriod: SESSION_START_PERIOD,
     isRunning: false,
     speed: 1,
     isClosed: false,
@@ -119,6 +112,7 @@ function buildInitialState(
   const tradablePeriod = getTradablePeriods(scenario, clock.currentPeriod)[0] ?? scenario.periods.at(-1);
   const selectedPeriod = tradablePeriod?.index ?? clock.currentPeriod;
   const contracts = createDefaultContracts(portfolio.defaultContractTemplateIds);
+  const trades = buildDayAheadAuctionTrades(scenario, contracts);
 
   return {
     portfolioId: portfolio.id,
@@ -127,32 +121,66 @@ function buildInitialState(
     scenario,
     scenarioConfig: resolvedScenarioConfig,
     scenarioConfigDraft: resolvedScenarioConfig,
-    mode: "manual" as GameMode,
     ...clock,
     selectedPeriod,
     contracts,
-    trades: buildDayAheadAuctionTrades(scenario, contracts),
+    trades,
     decisionLog: [],
-    orderDraft: buildInitialOrderDraft(scenario, selectedPeriod),
-    statusMessage: "Trading day opened. D-1 RDN setup is locked; RDB/SIDC is available.",
-    botResult: undefined,
+    orderDraft: buildClosingOrderDraft(
+      scenario,
+      contracts,
+      trades,
+      clock.currentPeriod,
+      selectedPeriod
+    ),
+    statusMessage: "The day-ahead position is fixed. You can now trade the rest of the day.",
   };
 }
 
 export const useSimulationStore = create<SimulationStore>((set, get) => ({
-  activeView: "dashboard",
+  activeView: "trade",
   isHelpOpen: false,
   isAlertsOpen: false,
-  isSidebarCollapsed: false,
+  isAdviceOn: true,
   ...buildInitialState(),
-  setView: (view) =>
-    set((state) => ({
-      activeView: view,
-      mode: view === "replay" ? "replay" : state.mode === "replay" ? "manual" : state.mode,
-    })),
+  setView: (view) => set({ activeView: view }),
   setHelpOpen: (open) => set({ isHelpOpen: open }),
   setAlertsOpen: (open) => set({ isAlertsOpen: open }),
-  toggleSidebar: () => set((state) => ({ isSidebarCollapsed: !state.isSidebarCollapsed })),
+  requestNewDay: (request) => {
+    const { isClosed, trades, contracts } = get();
+    const hasDecisions =
+      trades.some((trade) => trade.actor === "manual") ||
+      contracts.some((contract) => contract.signedAtPeriod >= 0);
+
+    set({ pendingNewDay: request, isRunning: false });
+
+    if (isClosed || !hasDecisions) {
+      get().confirmNewDay();
+    }
+  },
+  confirmNewDay: () => {
+    const state = get();
+    const request = state.pendingNewDay;
+
+    if (!request) {
+      return;
+    }
+
+    if (request.scenarioId) {
+      state.setScenario(request.scenarioId);
+    } else if (request.portfolioId) {
+      state.setPortfolio(request.portfolioId);
+    } else if (request.settings === "draft") {
+      state.applyScenarioConfig();
+    } else if (request.settings === "default") {
+      state.resetScenarioConfig();
+    } else {
+      state.resetScenario();
+    }
+
+    set({ pendingNewDay: undefined, activeView: "trade" });
+  },
+  cancelNewDay: () => set({ pendingNewDay: undefined }),
   setPortfolio: (portfolioId) => {
     const state = get();
     const parsedPortfolioId = parsePortfolioId(portfolioId);
@@ -173,8 +201,7 @@ export const useSimulationStore = create<SimulationStore>((set, get) => ({
       ...initialState,
       scenarioConfigDraft: state.scenarioConfigDraft,
       activeView,
-      mode: activeView === "replay" ? "replay" : "manual",
-      statusMessage: `Portfolio switched to ${initialState.portfolio.name}. RDN setup and contracts were rebuilt.`,
+      statusMessage: `Portfolio switched to ${initialState.portfolio.name}. A new day has started.`,
     });
   },
   setScenario: (scenarioId) => {
@@ -185,27 +212,20 @@ export const useSimulationStore = create<SimulationStore>((set, get) => ({
     set({
       ...initialState,
       activeView,
-      mode: activeView === "replay" ? "replay" : "manual",
       statusMessage: `Scenario switched to ${initialState.scenario.definition.name}.`,
     });
   },
-  setMode: (mode) =>
-    set((state) => ({
-      mode,
-      activeView:
-        mode === "replay" ? "replay" : state.activeView === "replay" ? "dashboard" : state.activeView,
-    })),
+  setAdviceOn: (on) => set({ isAdviceOn: on }),
   setSelectedPeriod: (periodIndex) =>
     set((state) => ({
       selectedPeriod: periodIndex,
-      orderDraft: {
-        ...state.orderDraft,
-        periodIndex,
-        limitPrice:
-          state.orderDraft.side === "buy"
-            ? (state.scenario.periods[periodIndex]?.intradayAsk ?? state.orderDraft.limitPrice) + 8
-            : (state.scenario.periods[periodIndex]?.intradayBid ?? state.orderDraft.limitPrice) - 8,
-      },
+      orderDraft: buildClosingOrderDraft(
+        state.scenario,
+        state.contracts,
+        state.trades,
+        state.currentPeriod,
+        periodIndex
+      ),
     })),
   updateScenarioConfigDraft: (draft) =>
     set((state) => {
@@ -216,13 +236,13 @@ export const useSimulationStore = create<SimulationStore>((set, get) => ({
 
       if (!parsed.success) {
         return {
-          statusMessage: "Scenario editor value is outside the supported calibration range.",
+          statusMessage: "That value is outside the supported range.",
         };
       }
 
       return {
         scenarioConfigDraft: parsed.data,
-        statusMessage: "Scenario editor draft updated. Apply to rebuild the trading day.",
+        statusMessage: "Settings changed. They apply when you start the new day.",
       };
     }),
   applyScenarioConfig: () => {
@@ -237,8 +257,7 @@ export const useSimulationStore = create<SimulationStore>((set, get) => ({
     set({
       ...initialState,
       activeView,
-      mode: activeView === "replay" ? "replay" : "manual",
-      statusMessage: `Scenario reset with seed ${initialState.scenario.metadata.seed}. Calibration preview is now live.`,
+      statusMessage: `New day built from seed ${initialState.scenario.metadata.seed}.`,
     });
   },
   resetScenarioConfig: () => {
@@ -250,28 +269,38 @@ export const useSimulationStore = create<SimulationStore>((set, get) => ({
     set({
       ...initialState,
       activeView,
-      mode: activeView === "replay" ? "replay" : "manual",
-      statusMessage: `Scenario config reset to ${initialState.scenario.definition.shortName} defaults.`,
+      statusMessage: `Settings are back to the defaults for ${initialState.scenario.definition.name}.`,
     });
   },
   updateOrderDraft: (draft) =>
-    set((state) => ({
-      orderDraft: {
-        ...state.orderDraft,
-        ...draft,
-      },
-    })),
+    set((state) => {
+      const orderDraft = { ...state.orderDraft, ...draft };
+      const period = state.scenario.periods[orderDraft.periodIndex];
+      // Switching sides moves the limit to the other side of the book, so the
+      // old limit does not silently block the order.
+      const isSideSwitch =
+        draft.side !== undefined &&
+        draft.side !== state.orderDraft.side &&
+        draft.limitPrice === undefined;
+
+      return {
+        orderDraft:
+          isSideSwitch && period
+            ? { ...orderDraft, limitPrice: marketableLimitPrice(period, orderDraft.side) }
+            : orderDraft,
+      };
+    }),
   play: () =>
     set((state) => ({
       isRunning: !state.isClosed,
       statusMessage: state.isClosed
-        ? "Trading day is closed. Reset the scenario to run it again."
-        : "Simulation clock is running.",
+        ? "The day is over. Start a new day to trade again."
+        : "The clock is running.",
     })),
   pause: () =>
     set({
       isRunning: false,
-      statusMessage: "Simulation clock paused.",
+      statusMessage: "The clock is paused.",
     }),
   toggleRun: () => {
     const state = get();
@@ -286,14 +315,14 @@ export const useSimulationStore = create<SimulationStore>((set, get) => ({
   setSpeed: (speed) =>
     set({
       speed: Math.min(Math.max(speed, 0.5), 8),
-      statusMessage: `Simulation speed set to ${speed}x.`,
+      statusMessage: `Clock speed set to ${speed}x.`,
     }),
   placeOrder: () => {
     const state = get();
     const period = state.scenario.periods[state.orderDraft.periodIndex];
 
     if (state.isClosed) {
-      set({ statusMessage: "Trading day is closed. Reset the scenario before trading again." });
+      set({ statusMessage: "The day is over. Start a new day to trade again." });
       return;
     }
 
@@ -323,18 +352,27 @@ export const useSimulationStore = create<SimulationStore>((set, get) => ({
       return;
     }
 
+    const trades = [...state.trades, preview.trade];
+    const { currency } = state.scenario.metadata;
+
     set({
-      trades: [...state.trades, preview.trade],
+      trades,
       decisionLog: [decisionLogEntry, ...state.decisionLog],
-      statusMessage: `${preview.trade.side.toUpperCase()} ${preview.trade.volumeMwh.toFixed(
+      orderDraft: buildClosingOrderDraft(
+        state.scenario,
+        state.contracts,
+        trades,
+        state.currentPeriod,
+        preview.trade.periodIndex
+      ),
+      statusMessage: `${preview.trade.side === "buy" ? "Bought" : "Sold"} ${preview.trade.volumeMwh.toFixed(
         1
-      )} MWh for ${period.label} matched at ${preview.trade.pricePlnMwh.toFixed(
+      )} MWh for ${period.label} at ${preview.trade.pricePlnMwh.toFixed(
         0
-      )} ${state.scenario.metadata.currency}/MWh. ${decisionLogEntry.title}: ${preview.pnlImpact.toFixed(
-        0
-      )} ${state.scenario.metadata.currency}, risk cut ${Math.max(preview.imbalanceReductionMwh, 0).toFixed(1)} MWh.`,
-      botResult: undefined,
-    });
+      )} ${currency}/MWh. Expected ${
+        preview.pnlImpact < 0 ? "loss" : "gain"
+      } ${formatCurrency(Math.abs(preview.pnlImpact), currency)}.`,
+      });
   },
   signContract: (templateId) => {
     const state = get();
@@ -351,25 +389,45 @@ export const useSimulationStore = create<SimulationStore>((set, get) => ({
       return;
     }
 
+    if (state.isClosed) {
+      set({ statusMessage: "The day is over. Start a new day to sign contracts." });
+      return;
+    }
+
+    const contract = offerContract(
+      templateId,
+      `manual-${state.contracts.length + 1}`,
+      state.scenario,
+      state.currentPeriod
+    );
+
+    if (!contract) {
+      set({ statusMessage: `${template.name} has nothing left to deliver today.` });
+      return;
+    }
+
+    const contracts = [...state.contracts, contract];
+
     set({
-      contracts: [
-        ...state.contracts,
-        createContractFromTemplate(
-          templateId,
-          `manual-${state.contracts.length + 1}`,
-          state.currentPeriod
-        ),
-      ],
-      statusMessage: `${template.name} signed. Recalculate your open imbalance before gate closure.`,
-      botResult: undefined,
-    });
+      contracts,
+      orderDraft: buildClosingOrderDraft(
+        state.scenario,
+        contracts,
+        state.trades,
+        state.currentPeriod,
+        state.orderDraft.periodIndex
+      ),
+      statusMessage: `${template.name} signed. It delivers from ${
+        state.scenario.periods[contract.deliveryStart].label
+      } and changes your open position from then on.`,
+      });
   },
   step: () =>
     set((state) => {
       if (state.isClosed) {
         return {
           isRunning: false,
-          statusMessage: "Trading day is already closed.",
+          statusMessage: "The day is already over.",
         };
       }
 
@@ -379,34 +437,29 @@ export const useSimulationStore = create<SimulationStore>((set, get) => ({
         getTradablePeriods(state.scenario, nextPeriod)[0] ?? state.scenario.periods[nextPeriod];
       const gateClosedThrough = nextPeriod + GATE_CLOSURE_LEAD_PERIODS;
       const shouldMoveOrderDraft = state.orderDraft.periodIndex <= gateClosedThrough;
-      const nextLimitPrice =
-        state.orderDraft.side === "buy"
-          ? Math.ceil(nextTradablePeriod.intradayAsk + 8)
-          : Math.floor(nextTradablePeriod.intradayBid - 8);
 
       return {
         currentPeriod: nextPeriod,
         isClosed,
         isRunning: isClosed ? false : state.isRunning,
-        activeView: isClosed ? "replay" : state.activeView,
-        mode: isClosed ? "replay" : state.mode,
+        activeView: isClosed ? "review" : state.activeView,
         selectedPeriod:
           state.selectedPeriod > gateClosedThrough
             ? state.selectedPeriod
             : nextTradablePeriod.index,
-        orderDraft: {
-          ...state.orderDraft,
-          periodIndex: shouldMoveOrderDraft
-            ? nextTradablePeriod.index
-            : state.orderDraft.periodIndex,
-          limitPrice: shouldMoveOrderDraft ? nextLimitPrice : state.orderDraft.limitPrice,
-          volumeMwh: Math.min(state.orderDraft.volumeMwh, nextTradablePeriod.liquidityMwh),
-        },
+        orderDraft:
+          shouldMoveOrderDraft && !isClosed
+            ? buildClosingOrderDraft(
+                state.scenario,
+                state.contracts,
+                state.trades,
+                nextPeriod,
+                nextTradablePeriod.index
+              )
+            : state.orderDraft,
         statusMessage: isClosed
-          ? "Trading day closed. Final imbalance settlement is available."
-          : `Advanced to ${state.scenario.periods[nextPeriod].label}. Period ${
-              nextPeriod + 1
-            }/96 is now visible.`,
+          ? "The day is over and every period is settled."
+          : `${state.scenario.periods[nextPeriod].label} is settled. Next open delivery is ${nextTradablePeriod.label}.`,
       };
     }),
   runToEnd: () =>
@@ -414,10 +467,9 @@ export const useSimulationStore = create<SimulationStore>((set, get) => ({
       currentPeriod: state.scenario.periods.length - 1,
       isRunning: false,
       isClosed: true,
-      activeView: "replay",
-      mode: "replay",
+      activeView: "review",
       selectedPeriod: state.scenario.periods.length - 1,
-      statusMessage: "Trading day closed. Final imbalance settlement is available.",
+      statusMessage: "The day is over and every period is settled.",
     })),
   resetScenario: () =>
     set((state) => {
@@ -430,39 +482,7 @@ export const useSimulationStore = create<SimulationStore>((set, get) => ({
       return {
         ...initialState,
         scenarioConfigDraft: state.scenarioConfigDraft,
-        activeView: state.activeView,
-        mode: state.activeView === "replay" ? "replay" : "manual",
+        activeView: "trade",
       };
     }),
-  reset: () =>
-    set((state) => {
-      const initialState = buildInitialState(
-        state.scenarioId,
-        state.scenarioConfig,
-        state.portfolioId
-      );
-
-      return {
-        ...initialState,
-        scenarioConfigDraft: state.scenarioConfigDraft,
-        activeView: state.activeView,
-        mode: state.activeView === "replay" ? "replay" : "manual",
-      };
-    }),
-  runBotComparison: () => {
-    const state = get();
-    const botResult = runAutopilot(
-      state.scenario,
-      state.contracts,
-      undefined,
-      getScenarioSetupTrades(state.trades)
-    );
-
-    set({
-      botResult,
-      statusMessage: `Autopilot placed ${botResult.trades.length} RDB trades and avoided ${botResult.avoidedImbalanceMwh.toFixed(
-        1
-      )} MWh of absolute imbalance vs do-nothing.`,
-    });
-  },
 }));

@@ -9,14 +9,22 @@ import {
 
 const PERIODS_PER_DAY = 96;
 
+/**
+ * How closely the system outlook tracks the outturn: the correlation hours
+ * ahead of delivery, and just before gate closure.
+ */
+const OUTLOOK_SKILL_EARLY = 0.45;
+const OUTLOOK_SKILL_LATE = 0.8;
+
 export const SCENARIOS: ScenarioDefinition[] = [
   {
     id: "sunny-negative",
     name: "Sunny negative-price day",
     shortName: "Sunny negative",
     description:
-      "Strong PV output pushes midday prices below zero while evening load still needs coverage.",
-    seed: 12031,
+      "Strong solar output pushes midday prices below zero, while the evening still needs cover.",
+    seed: 43535,
+    deliveryDate: "2026-05-12",
     difficulty: "training",
   },
   {
@@ -24,8 +32,9 @@ export const SCENARIOS: ScenarioDefinition[] = [
     name: "Sudden wind drop",
     shortName: "Wind drop",
     description:
-      "A weather front fades faster than forecast, leaving the portfolio short in late afternoon.",
-    seed: 88021,
+      "A weather front fades faster than forecast. Your wind output misses and the whole system runs short from 14:00 to 19:00.",
+    seed: 71763,
+    deliveryDate: "2025-10-22",
     difficulty: "standard",
   },
   {
@@ -33,8 +42,9 @@ export const SCENARIOS: ScenarioDefinition[] = [
     name: "Winter peak demand",
     shortName: "Winter peak",
     description:
-      "Low temperature and evening demand create expensive scarcity periods with thin liquidity.",
-    seed: 44290,
+      "Cold weather and evening demand make energy expensive, and there is little to buy or sell.",
+    seed: 86867,
+    deliveryDate: "2026-01-14",
     difficulty: "standard",
   },
   {
@@ -42,8 +52,9 @@ export const SCENARIOS: ScenarioDefinition[] = [
     name: "Conventional unit outage",
     shortName: "Unit outage",
     description:
-      "An outage shock after noon lifts intraday and imbalance prices for several hours.",
-    seed: 90110,
+      "A large unit trips at noon. The system is short until late afternoon and imbalance prices climb.",
+    seed: 1320,
+    deliveryDate: "2026-09-09",
     difficulty: "hard",
   },
   {
@@ -51,8 +62,9 @@ export const SCENARIOS: ScenarioDefinition[] = [
     name: "PV oversupply stress",
     shortName: "PV oversupply",
     description:
-      "The market is long around noon, so surplus energy is expensive to dispose of.",
-    seed: 73112,
+      "The whole system has too much solar around noon, so a surplus of your own is costly to leave open.",
+    seed: 8707,
+    deliveryDate: "2026-06-16",
     difficulty: "standard",
   },
   {
@@ -60,8 +72,9 @@ export const SCENARIOS: ScenarioDefinition[] = [
     name: "Chaotic weather hard mode",
     shortName: "Chaos hard",
     description:
-      "Cloud ramps, load error and volatile imbalance spreads test every weak hedge.",
-    seed: 62219,
+      "Fast clouds, large load errors, a fading wind and an evening outage, all on one day.",
+    seed: 27771,
+    deliveryDate: "2025-11-18",
     difficulty: "hard",
   },
 ];
@@ -78,6 +91,8 @@ interface ScenarioTuning {
   eveningScarcity: number;
   windDropAfter?: number;
   outageWindow?: [number, number];
+  /** Extra scale on wind forecast errors, from the scenario editor. */
+  windVolatility?: number;
 }
 
 const SCENARIO_TUNING: Record<ScenarioId, ScenarioTuning> = {
@@ -110,7 +125,7 @@ const SCENARIO_TUNING: Record<ScenarioId, ScenarioTuning> = {
     loadScale: 1.3,
     volatility: 1.0,
     priceVolatility: 1,
-    liquidityStress: 0,
+    liquidityStress: 0.25,
     priceShift: 95,
     middayPriceDip: 20,
     eveningScarcity: 230,
@@ -153,7 +168,7 @@ const SCENARIO_TUNING: Record<ScenarioId, ScenarioTuning> = {
   },
 };
 
-function createRng(seed: number): () => number {
+export function createRng(seed: number): () => number {
   let state = seed >>> 0;
 
   return () => {
@@ -248,18 +263,116 @@ function buildScenarioTuning(
     ...baseTuning,
     pvScale: baseTuning.pvScale * config.pvIntensity,
     loadScale: baseTuning.loadScale * config.loadStress,
-    volatility: baseTuning.volatility * config.windVolatility,
+    windVolatility: config.windVolatility,
     liquidityStress: config.liquidityStress,
     priceVolatility: config.priceVolatility,
     outageWindow: resolveOutageWindow(definition, baseTuning, config),
   };
 }
 
+interface ForecastSurprise {
+  /** Shift of the system balance in MW, negative when it runs short. */
+  systemMw: number;
+  /** Shift of the book's own output in MWh. */
+  bookMwh: number;
+}
+
+/**
+ * The event a scenario is named after, as something the day-ahead market did
+ * not see. It moves the system balance, and through it the imbalance price and
+ * the outlook, while the day-ahead price stays as it was set.
+ */
+function forecastSurprise(
+  id: ScenarioId,
+  tuning: ScenarioTuning,
+  index: number
+): ForecastSurprise {
+  const inWindow = (from: number, to: number) => index >= from && index <= to;
+  const surprise: ForecastSurprise = { systemMw: 0, bookMwh: 0 };
+
+  if (id === "wind-drop" && inWindow(56, 75)) {
+    surprise.systemMw -= 170;
+    surprise.bookMwh -= 2;
+  }
+
+  if (id === "pv-oversupply" && inWindow(40, 60)) {
+    surprise.systemMw += 140;
+  }
+
+  if (tuning.outageWindow && inWindow(...tuning.outageWindow)) {
+    surprise.systemMw -= 190;
+  }
+
+  return surprise;
+}
+
+/**
+ * Blend of the outturn and independent noise with the same spread, scaled by
+ * its own skill so that ordinary errors are neither over- nor understated.
+ *
+ * The scenario events in `forecastSurprise` are scaled down with the rest, so
+ * the outlook understates them. That is intended: they are what the forecast
+ * got wrong that day, and only the scenario description warns about them.
+ */
+function systemOutlook(systemErrorMw: number, noiseMw: number, skill: number): number {
+  return round(skill * (skill * systemErrorMw + Math.sqrt(1 - skill ** 2) * noiseMw), 1);
+}
+
+const MIN_PRICE_JUMP_PLN_MWH = 200;
+
+/**
+ * Share of one quarter's system error that carries over to the next. The
+ * settled Polish system balance had a lag-1 autocorrelation of 0.93 in
+ * September to November 2026 (PSE report "sk").
+ */
+const SYSTEM_PERSISTENCE = 0.9;
+
+/** Turns independent shocks into a slowly wandering series of equal variance. */
+function createDrift(): (shock: number) => number {
+  let level: number | undefined;
+
+  return (shock) => {
+    level =
+      level === undefined
+        ? shock
+        : SYSTEM_PERSISTENCE * level + Math.sqrt(1 - SYSTEM_PERSISTENCE ** 2) * shock;
+
+    return level;
+  };
+}
+
+/**
+ * Polish imbalance price (CEN) for one quarter: the lower of the balancing
+ * energy price and the day-ahead price when the system is long, the higher when
+ * it is short, and the balancing energy price when it is exactly balanced. A
+ * day-ahead price of zero counts as one grosz against the system.
+ *
+ * Source: PSE, Warunki Dotyczące Bilansowania, point 13.3, formula 13.1.
+ */
+export function imbalancePriceFor(
+  balancingEnergyPrice: number,
+  dayAheadPrice: number,
+  systemImbalanceMw: number
+): number {
+  if (systemImbalanceMw === 0) {
+    return balancingEnergyPrice;
+  }
+
+  if (systemImbalanceMw > 0) {
+    return Math.min(balancingEnergyPrice, dayAheadPrice === 0 ? -0.01 : dayAheadPrice);
+  }
+
+  return Math.max(balancingEnergyPrice, dayAheadPrice === 0 ? 0.01 : dayAheadPrice);
+}
+
 function createPeriod(
   definition: ScenarioDefinition,
   tuning: ScenarioTuning,
   index: number,
-  rng: () => number
+  rng: () => number,
+  outlookRng: () => number,
+  systemDrift: (shock: number) => number,
+  outlookDrift: (shock: number) => number
 ): PeriodSnapshot {
   const hour = index / 4;
   const daylight = daylightShape(hour);
@@ -270,13 +383,15 @@ function createPeriod(
   const cloudCover = clamp(cloudBase, 0.02, 0.92);
   const irradiance = round(daylight * (1 - cloudCover * 0.75) * 1000, 1);
 
+  const windVolatility = tuning.windVolatility ?? 1;
+  const surprise = forecastSurprise(definition.id, tuning, index);
   const windTrend = 7.5 + 2.4 * wave(index, -12) + 1.2 * Math.sin(index / 7);
   const windShock =
     tuning.windDropAfter && index >= tuning.windDropAfter
       ? -3.6 - 0.7 * Math.sin(index / 2)
       : 0;
   const windSpeedMs = clamp(
-    windTrend + windShock + (rng() - 0.5) * 2.2 * tuning.volatility,
+    windTrend + windShock + (rng() - 0.5) * 2.2 * tuning.volatility * windVolatility,
     1.2,
     17
   );
@@ -303,7 +418,7 @@ function createPeriod(
   const windExpected = tuning.windScale * clamp((windSpeedMs / 13) ** 2 * 12, 1.2, 20);
   const windForecast = clamp(windExpected + (rng() - 0.5) * 1.6, 0.4, 21);
   const windActual = clamp(
-    windExpected + (rng() - 0.5) * 3.2 * tuning.volatility,
+    windExpected + (rng() - 0.5) * 3.2 * tuning.volatility * windVolatility + surprise.bookMwh,
     0.4,
     21
   );
@@ -326,11 +441,6 @@ function createPeriod(
   const priceVolatility = tuning.priceVolatility;
   const middayDip = daylight > 0.55 ? tuning.middayPriceDip * daylight : 0;
   const eveningScarcity = isEveningPeak(index) ? tuning.eveningScarcity : 0;
-  const outagePremium =
-    tuning.outageWindow && index >= tuning.outageWindow[0] && index <= tuning.outageWindow[1]
-      ? 130 + (rng() - 0.5) * 45 * priceVolatility
-      : 0;
-
   // --- system level -------------------------------------------------------
   // A book of this size is a price taker. The day-ahead fixing is set by the
   // whole system against D-1 forecasts, so it must not be derived from this
@@ -341,29 +451,31 @@ function createPeriod(
     tuning.windScale * clamp((windSpeedMs / 13) ** 2 * 11, 1.2, 20);
   const systemForecastResidual = tuning.loadScale * (peakLoad + tempLoad) - systemRenewableShape;
   // The system's forecast error is its own, independent of the portfolio's.
-  const systemErrorMw = (rng() - 0.5) * 6.5 * tuning.volatility * priceVolatility;
+  // Wind is about half of what drives it.
+  const systemNoise = 6.5 * tuning.volatility * priceVolatility * (0.5 + 0.5 * windVolatility);
+  const systemErrorMw = systemDrift(rng() - 0.5) * systemNoise;
 
   const scarcity =
-    Math.max(systemForecastResidual, 0) * (9 + tuning.volatility * 2 * priceVolatility);
+    Math.max(systemForecastResidual, 0) * (9 + tuning.volatility * 2);
   const spotPrice =
     290 +
     tuning.priceShift +
     scarcity -
     middayDip +
     eveningScarcity +
-    outagePremium +
     (rng() - 0.5) * 45 * tuning.volatility * priceVolatility;
   const rdnPrice = round(spotPrice, 2);
 
   // Positive when the system ends up long. This sign, not the participant's,
   // is what selects the imbalance price.
-  const systemImbalanceMw = round(-systemErrorMw * 150, 1);
+  const systemImbalanceMw = round(-systemErrorMw * 150 + surprise.systemMw, 1);
+  // Drawn from its own stream, so the outlook does not disturb prices or volumes.
+  const outlookNoiseMw = outlookDrift(outlookRng() - 0.5) * systemNoise * 150;
 
   // Balancing energy price: the ex-post cost of the balancing stack. It tracks
-  // how short the system is and has genuinely fat tails — Poland saw evening
-  // CEN above 1,000 PLN/MWh in 2025 and a record -36,932.50 PLN/MWh on
-  // 30 July 2025, so a bounded affine function of the day-ahead price carried
-  // no risk at all.
+  // how short the system is and has fat tails. Settled imbalance prices ranged
+  // from -45,017 PLN/MWh (29 October 2025) to +48,160 (21 October 2025) in the
+  // PSE "energy-prices" report, checked on 30 December 2026.
   const stress = -systemImbalanceMw / 400;
   const tail = rng();
   const spike =
@@ -372,21 +484,23 @@ function createPeriod(
       : tail < 0.015
         ? -(700 + rng() * 2200) * priceVolatility
         : 0;
-  const balancingEnergyPrice = round(
+  const ordinaryBalancingPrice =
     spotPrice +
-      stress * (95 + tuning.volatility * 40 * priceVolatility) +
-      (rng() - 0.5) * 70 * priceVolatility +
-      spike,
-    2
-  );
+    stress * (95 + tuning.volatility * 40 * priceVolatility) +
+    (rng() - 0.5) * 70 * priceVolatility;
+  const balancingEnergyPrice = round(ordinaryBalancingPrice + spike, 2);
 
   // Single price, both directions (see PeriodSnapshot.imbalancePrice).
   const imbalancePrice = round(
-    systemImbalanceMw > 0
-      ? Math.min(balancingEnergyPrice, rdnPrice)
-      : Math.max(balancingEnergyPrice, rdnPrice),
+    imbalancePriceFor(balancingEnergyPrice, rdnPrice, systemImbalanceMw),
     2
   );
+  // A jump against the direction of the system is capped by the day-ahead price
+  // and changes little, so only what reached the settled price counts.
+  const isPriceJump =
+    Math.abs(
+      imbalancePrice - imbalancePriceFor(ordinaryBalancingPrice, rdnPrice, systemImbalanceMw)
+    ) > MIN_PRICE_JUMP_PLN_MWH;
 
   const spread = clamp(
     12 +
@@ -409,8 +523,11 @@ function createPeriod(
     intradayBid: round(spotPrice - spread / 2, 2),
     intradayAsk: round(spotPrice + spread / 2, 2),
     systemImbalanceMw,
+    systemOutlookEarlyMw: systemOutlook(systemImbalanceMw, outlookNoiseMw, OUTLOOK_SKILL_EARLY),
+    systemOutlookLateMw: systemOutlook(systemImbalanceMw, outlookNoiseMw, OUTLOOK_SKILL_LATE),
     balancingEnergyPrice,
     imbalancePrice,
+    isPriceJump,
     liquidityMwh: round(
       clamp(
         32 -
@@ -441,8 +558,11 @@ export function createScenario(
   );
   const tuning = buildScenarioTuning(definition, scenarioConfig);
   const rng = createRng(scenarioConfig.seed);
+  const outlookRng = createRng(scenarioConfig.seed ^ 0x5bd1e995);
+  const systemDrift = createDrift();
+  const outlookDrift = createDrift();
   const periods = Array.from({ length: PERIODS_PER_DAY }, (_, index) =>
-    createPeriod(definition, tuning, index, rng)
+    createPeriod(definition, tuning, index, rng, outlookRng, systemDrift, outlookDrift)
   );
 
   return {
@@ -450,10 +570,9 @@ export function createScenario(
     metadata: {
       source: "synthetic-calibrated",
       seed: scenarioConfig.seed,
-      deliveryDate: "2025-05-13",
+      deliveryDate: definition.deliveryDate,
       marketArea: "PL Market",
       currency: "PLN",
-      generatedAtLabel: "2025-05-12 14:30",
       config: scenarioConfig,
     },
     periods,

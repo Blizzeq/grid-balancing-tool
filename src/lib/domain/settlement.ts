@@ -61,6 +61,10 @@ export function settlePeriod(
   priceOverride: SettlementPriceOverride = {}
 ): PeriodSettlement {
   const contractSettlement = settleContractsForPeriod(period, contracts, basis);
+  const forecast =
+    basis === "forecast"
+      ? contractSettlement
+      : settleContractsForPeriod(period, contracts, "forecast");
   const tradeSettlement = settleTradesForPeriod(period.index, trades);
   const boughtMwh = contractSettlement.boughtMwh + tradeSettlement.boughtMwh;
   const soldMwh = contractSettlement.soldMwh + tradeSettlement.soldMwh;
@@ -78,9 +82,9 @@ export function settlePeriod(
   return {
     periodIndex: period.index,
     label: period.label,
-    forecastGeneration: period.forecastGeneration,
+    forecastGeneration: round(forecast.generationMwh),
     actualGeneration: contractSettlement.generationMwh,
-    forecastLoad: period.forecastLoad,
+    forecastLoad: round(forecast.loadMwh),
     actualLoad: contractSettlement.loadMwh,
     contractedPosition: round(contractedPosition),
     marketPosition: round(marketPosition),

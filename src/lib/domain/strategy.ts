@@ -4,6 +4,7 @@ import {
   buildKnownPeriodView,
   consumedLiquidityMwh,
   executeOrder,
+  SESSION_START_PERIOD,
 } from "./markets";
 import { settlePortfolio, settleTradesForPeriod } from "./settlement";
 import type {
@@ -72,10 +73,6 @@ function createRecommendedOrder(
   // more than it costs to trade — and when the period is expected to settle
   // above the bid, holding the position is the better call.
   //
-  // The previous test compared the bid against an "expected long price" that
-  // was constructed a full spread below the day-ahead price, so it was true in
-  // every period of every scenario. The bot was a fixed "always flatten" rule
-  // wearing the costume of a price decision.
   if (expectedNet > 0) {
     const shouldSell =
       knownPeriod.intradayBid >
@@ -121,7 +118,11 @@ export function runAutopilot(
   const settlementTrades: MarketTrade[] = [...initialTrades];
   const doNothing = settlePortfolio(scenario.periods, contracts, settlementTrades);
 
-  for (let currentPeriod = 0; currentPeriod < scenario.periods.length; currentPeriod += 1) {
+  for (
+    let currentPeriod = SESSION_START_PERIOD;
+    currentPeriod < scenario.periods.length;
+    currentPeriod += 1
+  ) {
     // Only the book as it stood at this point in the day. A contract signed at
     // 10:00 cannot have hedged the 07:00 delivery, and re-running the script
     // over the whole day against the final book let it do exactly that.
