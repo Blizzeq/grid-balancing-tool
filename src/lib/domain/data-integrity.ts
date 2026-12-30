@@ -256,6 +256,8 @@ function validatePeriod(
     period.imbalancePrice,
     period.balancingEnergyPrice,
     period.systemImbalanceMw,
+    period.systemOutlookEarlyMw,
+    period.systemOutlookLateMw,
     period.liquidityMwh,
     period.weather.cloudCover,
     period.weather.irradiance,

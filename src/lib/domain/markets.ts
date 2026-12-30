@@ -16,14 +16,21 @@ const DAY_AHEAD_HEDGE_RATIO = 0.78;
 const MIN_EXECUTABLE_RDB_MWH = 0.1;
 const RDB_DEPTH_VOLUME_SHARES = [0.35, 0.35, 0.3] as const;
 /**
- * Periods of lead time before delivery that intraday trading closes.
- *
- * One 15-minute period. The rule used to be "anything after the current
- * period", which let a participant trade a delivery that began the instant the
- * current one ended — a gate closure of zero. It also gave the human an edge
- * the autopilot never took, since the script already keeps a period in hand.
+ * Whole periods between the current one and the first that can still be
+ * traded. Intraday trading for delivery in Poland closes 60 minutes ahead, so
+ * at 10:45 the first open delivery is 11:45.
  */
-export const GATE_CLOSURE_LEAD_PERIODS = 1;
+export const GATE_CLOSURE_LEAD_PERIODS = 3;
+
+/**
+ * Period at which the trading day opens for the player: 10:45, after the
+ * day-ahead position is fixed. The script starts here too, so both of them
+ * manage the same deliveries.
+ */
+export const SESSION_START_PERIOD = 43;
+
+/** Largest open position the desk may hold in one delivery period. */
+export const POSITION_LIMIT_MWH = 20;
 
 export interface OrderExecution {
   accepted: boolean;
@@ -73,26 +80,35 @@ function clampPeriodIndex(index: number, scenario: Scenario): number {
   return Math.min(Math.max(index, 0), scenario.periods.length - 1);
 }
 
-/**
- * Ex-ante estimate of the imbalance price, from information a participant
- * actually has before delivery: the day-ahead price and the forecast tightness
- * of the period.
- *
- * The previous version returned a long price a full spread *below* and a short
- * price a full spread *above* the day-ahead price. That wedge grew with the
- * spread, which made "close the position" arithmetically profitable in every
- * period of every scenario — the autopilot's supposed economic test could
- * never be false. The estimate now centres on the day-ahead price and only
- * tilts with forecast tightness, so staying open is sometimes the better call,
- * which is the actual intraday decision.
- */
-function expectedImbalancePrice(period: PeriodSnapshot): number {
-  const tightness = period.forecastLoad - period.forecastGeneration;
-  const reference = (period.forecastLoad + period.forecastGeneration) / 2 || 1;
-  // Normalised: positive when the period looks short, negative when long.
-  const tilt = clamp(tightness / reference, -1, 1);
+/** Periods of lead time over which the system outlook sharpens. */
+const OUTLOOK_HORIZON_PERIODS = 16;
 
-  return round(period.rdnPrice + tilt * 42);
+/**
+ * PLN/MWh by which the imbalance price moves away from the day-ahead price for
+ * each MW of system imbalance. Regressed over 200 seeds of every scenario,
+ * where it stays between 0.43 and 0.46.
+ */
+const IMBALANCE_PRICE_SLOPE = 0.43;
+
+/** Expected system imbalance for a delivery, seen from the current period. */
+function systemOutlookMw(period: PeriodSnapshot, currentPeriod: number): number {
+  const lead = period.index - currentPeriod - GATE_CLOSURE_LEAD_PERIODS - 1;
+  const earliness = clamp(lead / OUTLOOK_HORIZON_PERIODS, 0, 1);
+
+  return round(
+    period.systemOutlookLateMw +
+      (period.systemOutlookEarlyMw - period.systemOutlookLateMw) * earliness,
+    0
+  );
+}
+
+/**
+ * Ex-ante estimate of the imbalance price: the day-ahead price, moved in the
+ * direction the system is expected to lean. A short system pushes it up, a
+ * long one pushes it down.
+ */
+function expectedImbalancePrice(period: PeriodSnapshot, outlookMw: number): number {
+  return round(period.rdnPrice - outlookMw * IMBALANCE_PRICE_SLOPE);
 }
 
 /**
@@ -127,7 +143,7 @@ export function buildKnownPeriodView(
   const safeCurrentPeriod = clampPeriodIndex(currentPeriod, scenario);
   const period = scenario.periods[safeTargetPeriod];
   const isSettled = safeTargetPeriod <= safeCurrentPeriod;
-  const expectedPrice = expectedImbalancePrice(period);
+  const outlookMw = systemOutlookMw(period, safeCurrentPeriod);
 
   return {
     periodIndex: period.index,
@@ -141,7 +157,8 @@ export function buildKnownPeriodView(
     intradayBid: period.intradayBid,
     intradayAsk: period.intradayAsk,
     liquidityMwh: period.liquidityMwh,
-    expectedImbalancePrice: expectedPrice,
+    systemOutlookMw: outlookMw,
+    expectedImbalancePrice: expectedImbalancePrice(period, outlookMw),
     actualImbalancePrice: isSettled ? period.imbalancePrice : null,
     actualSystemImbalanceMw: isSettled ? period.systemImbalanceMw : null,
     isSettled,
@@ -219,31 +236,33 @@ export function buildScenarioCalibrationReport(
 }
 
 /**
- * @param consumedMwh volume already executed in this delivery period. The book
- *   used to regenerate at full size for every order, so the same 28 MWh could
- *   be bought over and over and depth was never a constraint.
+ * @param consumedMwh volume already executed in this delivery period. It is
+ *   taken off the best level first, so splitting an order into small pieces
+ *   costs the same as sending it whole.
  */
 export function buildRdbDepth(period: PeriodSnapshot, consumedMwh = 0): RdbBookLevel[] {
   const spread = Math.max(period.intradayAsk - period.intradayBid, 1);
   const priceStep = Math.max(2, spread * 0.2);
-  const available = Math.max(round(period.liquidityMwh - consumedMwh, 1), 0);
-  let remainingVolume = available;
+  let unallocated = period.liquidityMwh;
+  let consumed = consumedMwh;
+  let cumulative = 0;
 
   return RDB_DEPTH_VOLUME_SHARES.map((share, index) => {
-    const level = index + 1;
-    const volumeMwh =
-      index === RDB_DEPTH_VOLUME_SHARES.length - 1
-        ? remainingVolume
-        : round(available * share, 1);
+    const isLastLevel = index === RDB_DEPTH_VOLUME_SHARES.length - 1;
+    const fullVolume = isLastLevel ? unallocated : round(period.liquidityMwh * share, 1);
+    const taken = Math.min(consumed, fullVolume);
+    const volumeMwh = round(fullVolume - taken, 1);
 
-    remainingVolume = round(Math.max(0, remainingVolume - volumeMwh), 1);
+    unallocated = round(unallocated - fullVolume, 1);
+    consumed = round(consumed - taken, 1);
+    cumulative = round(cumulative + volumeMwh, 1);
 
     return {
-      level,
+      level: index + 1,
       bidPrice: round(period.intradayBid - priceStep * index),
       askPrice: round(period.intradayAsk + priceStep * index),
-      volumeMwh: round(volumeMwh, 1),
-      cumulativeVolumeMwh: round(available - remainingVolume, 1),
+      volumeMwh,
+      cumulativeVolumeMwh: cumulative,
     };
   });
 }
@@ -346,28 +365,32 @@ export function executeOrder(
   if (draft.market !== "RDB") {
     return {
       accepted: false,
-      reason: "RDN is locked as the D-1 auction setup. Use RDB/SIDC for intraday trading.",
+      reason: "The day-ahead auction is over. Only the intraday market is open.",
     };
   }
 
   if (draft.periodIndex <= submittedAtPeriod + GATE_CLOSURE_LEAD_PERIODS) {
     return {
       accepted: false,
-      reason: "Gate closure: intraday trading for this delivery period has closed.",
+      reason: "Trading for this quarter has closed. It ends an hour before delivery.",
     };
   }
 
   const quote = quoteRdbOrder(draft, period, consumedMwh);
 
   if (quote.filledVolumeMwh < MIN_EXECUTABLE_RDB_MWH) {
-    const bestPrice = draft.side === "buy" ? "ask" : "bid";
+    const best = buildRdbDepth(period, consumedMwh).find(
+      (level) => level.volumeMwh >= MIN_EXECUTABLE_RDB_MWH
+    );
 
     return {
       accepted: false,
       reason:
-        period.liquidityMwh < MIN_EXECUTABLE_RDB_MWH
-          ? "No executable RDB liquidity remains for this delivery period."
-          : `${draft.side === "buy" ? "Buy" : "Sell"} limit does not cross executable RDB ${bestPrice} depth.`,
+        !best
+          ? "Nothing is left on offer for this quarter."
+          : draft.side === "buy"
+            ? `The cheapest offer is ${best.askPrice.toFixed(0)} PLN. Raise your highest price to buy.`
+            : `The best bid is ${best.bidPrice.toFixed(0)} PLN. Lower your lowest price to sell.`,
       quote,
     };
   }
@@ -379,7 +402,7 @@ export function executeOrder(
         ? `Partial fill: ${quote.filledVolumeMwh.toFixed(1)} of ${quote.requestedVolumeMwh.toFixed(
             1
           )} MWh matched across ${quote.fills.length} RDB depth levels.`
-        : `Order matched across ${quote.fills.length} simulated RDB depth levels.`,
+        : `Filled at ${quote.fills.length} price ${quote.fills.length === 1 ? "level" : "levels"}.`,
     quote,
     trade: {
       id: createTradeId(actor, draft.periodIndex, tradeCount),

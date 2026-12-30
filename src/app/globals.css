@@ -85,6 +85,7 @@
   --energy-negative: oklch(0.69 0.214 22);
   --energy-warning: oklch(0.83 0.16 84);
   --energy-cyan: oklch(0.78 0.126 219);
+  --energy-storm: oklch(0.74 0.15 305);
   --energy-amber: oklch(0.78 0.151 67);
   --energy-surface: oklch(0.165 0.018 252);
 }

@@ -1,5 +1,7 @@
+import { openingBook } from "./contracts";
 import {
   GATE_CLOSURE_LEAD_PERIODS,
+  POSITION_LIMIT_MWH,
   buildKnownPeriodView,
   consumedLiquidityMwh,
   executeOrder,
@@ -10,12 +12,13 @@ import type {
   MarketTrade,
   OrderDraft,
   PeriodSettlement,
+  PeriodSnapshot,
   Scenario,
   TradeSide,
 } from "./types";
 
-const DECISION_BUFFER_MWH = 1.5;
-const DECISION_RISK_LIMIT_MWH = 25;
+/** Positions smaller than this are not worth a trade. */
+const DECISION_BUFFER_MWH = 0.5;
 const DECISION_LIQUIDITY_USAGE = 0.75;
 
 export interface OrderImpactPreview {
@@ -51,6 +54,8 @@ export interface DecisionLogEntry {
   title: string;
   summary: string;
   reason: string;
+  /** Average fill price, for accepted orders. */
+  executionPrice?: number;
   pnlImpact: number;
   imbalanceReductionMwh: number;
   beforeImbalanceMwh: number;
@@ -65,7 +70,7 @@ export interface StrategyDuelInsight {
   id: string;
   periodIndex: number;
   label: string;
-  category: "missed-trade" | "wrong-side" | "too-late" | "too-much-volume";
+  category: "missed-trade" | "extra-trade" | "wrong-side" | "too-little-volume" | "too-much-volume";
   title: string;
   description: string;
   manualPnl: number;
@@ -90,6 +95,8 @@ export interface DecisionCandidate {
   label: string;
   expectedNetMwh: number;
   expectedImbalancePnl: number;
+  /** Expected system imbalance in MW, negative when the system is short. */
+  systemOutlookMw: number;
   rdbBid: number;
   rdbAsk: number;
   liquidityMwh: number;
@@ -157,10 +164,25 @@ export function buildOrderImpactPreview(
     consumedLiquidityMwh(trades, draft.periodIndex)
   );
 
-  if (!execution.trade) {
+  const after = execution.trade
+    ? buildExpectedSettlement(
+        scenario,
+        contracts,
+        [...trades, execution.trade],
+        currentPeriod,
+        period.index
+      )
+    : before;
+  const breachesLimit =
+    Math.abs(after.imbalanceMwh) > POSITION_LIMIT_MWH &&
+    Math.abs(after.imbalanceMwh) > Math.abs(before.imbalanceMwh);
+
+  if (!execution.trade || breachesLimit) {
     return {
       accepted: false,
-      reason: execution.reason,
+      reason: breachesLimit
+        ? `This would leave ${Math.abs(after.imbalanceMwh).toFixed(1)} MWh open. The desk limit is ${POSITION_LIMIT_MWH} MWh per period.`
+        : execution.reason,
       periodIndex: period.index,
       label: period.label,
       side: draft.side,
@@ -178,14 +200,6 @@ export function buildOrderImpactPreview(
       totalExecutionCostPln: execution.quote?.totalExecutionCostPln ?? 0,
     };
   }
-
-  const after = buildExpectedSettlement(
-    scenario,
-    contracts,
-    [...trades, execution.trade],
-    currentPeriod,
-    period.index
-  );
 
   return {
     accepted: true,
@@ -220,11 +234,11 @@ function titleForDecision(preview: OrderImpactPreview): string {
   }
 
   if (preview.imbalanceReductionMwh > 0) {
-    return "Risk cut, paid premium";
+    return "Safer, at a price";
   }
 
   if (preview.imbalanceReductionMwh < 0) {
-    return "Added imbalance risk";
+    return preview.pnlImpact > 0 ? "Took a position" : "Added risk for no expected gain";
   }
 
   return "Neutral execution";
@@ -247,7 +261,7 @@ function priceQualityFor(preview: OrderImpactPreview): DecisionLogEntry["priceQu
 }
 
 function toneForDecision(preview: OrderImpactPreview): DecisionLogEntry["tone"] {
-  if (!preview.accepted || preview.imbalanceReductionMwh < 0) {
+  if (!preview.accepted) {
     return "negative";
   }
 
@@ -259,7 +273,7 @@ function toneForDecision(preview: OrderImpactPreview): DecisionLogEntry["tone"] 
     return "warning";
   }
 
-  return "neutral";
+  return preview.pnlImpact > 0 ? "neutral" : "negative";
 }
 
 export function buildDecisionLogEntry(
@@ -284,12 +298,13 @@ export function buildDecisionLogEntry(
     accepted: preview.accepted,
     title: titleForDecision(preview),
     summary: preview.accepted
-      ? `${preview.side.toUpperCase()} ${round(preview.volumeMwh, 1)} MWh moved expected imbalance from ${round(
+      ? `${preview.side === "buy" ? "Bought" : "Sold"} ${round(preview.volumeMwh, 1)} MWh. Your expected open position went from ${round(
           preview.beforeImbalanceMwh,
           1
         )} to ${round(preview.afterImbalanceMwh, 1)} MWh.`
       : preview.reason,
     reason: preview.reason,
+    executionPrice: preview.executionPrice,
     pnlImpact: preview.pnlImpact,
     imbalanceReductionMwh: preview.imbalanceReductionMwh,
     beforeImbalanceMwh: preview.beforeImbalanceMwh,
@@ -299,6 +314,53 @@ export function buildDecisionLogEntry(
     tone: toneForDecision(preview),
     createdAtLabel: submittedAtLabel,
   };
+}
+
+/**
+ * An order that closes the open position in a delivery period, as far as the
+ * intraday book allows. A flat period gets a 1 MWh buy as a neutral start.
+ */
+export function buildClosingOrderDraft(
+  scenario: Scenario,
+  contracts: Contract[],
+  trades: MarketTrade[],
+  currentPeriod: number,
+  periodIndex: number
+): OrderDraft {
+  const period = scenario.periods[periodIndex];
+  const { imbalanceMwh } = buildExpectedSettlement(
+    scenario,
+    contracts,
+    trades,
+    currentPeriod,
+    periodIndex
+  );
+  const side: TradeSide = imbalanceMwh > 0 ? "sell" : "buy";
+  const openMwh = round(Math.abs(imbalanceMwh), 1);
+  const availableMwh = round(
+    Math.max(period.liquidityMwh - consumedLiquidityMwh(trades, periodIndex), 0.1),
+    1
+  );
+
+  return {
+    side,
+    market: "RDB",
+    periodIndex,
+    volumeMwh: Math.min(openMwh === 0 ? 1 : openMwh, availableMwh),
+    limitPrice: marketableLimitPrice(period, side),
+  };
+}
+
+/** A limit far enough through the best price to reach the whole book. */
+export function marketableLimitPrice(
+  period: Pick<PeriodSnapshot, "intradayAsk" | "intradayBid">,
+  side: TradeSide
+): number {
+  const reach = Math.max(8, Math.ceil((period.intradayAsk - period.intradayBid) * 0.4));
+
+  return side === "buy"
+    ? Math.ceil(period.intradayAsk + reach)
+    : Math.floor(period.intradayBid - reach);
 }
 
 function buildRecommendedDraft(
@@ -316,8 +378,7 @@ function buildRecommendedDraft(
   const side: TradeSide = expectedNetMwh > 0 ? "sell" : "buy";
   const volumeMwh = round(
     Math.min(
-      Math.abs(expectedNetMwh) - DECISION_BUFFER_MWH,
-      DECISION_RISK_LIMIT_MWH,
+      Math.abs(expectedNetMwh),
       period.liquidityMwh * DECISION_LIQUIDITY_USAGE
     ),
     1
@@ -332,25 +393,36 @@ function buildRecommendedDraft(
     market: "RDB",
     periodIndex: period.index,
     volumeMwh,
-    limitPrice:
-      side === "buy" ? Math.ceil(period.intradayAsk + 8) : Math.floor(period.intradayBid - 8),
+    limitPrice: marketableLimitPrice(period, side),
   };
 }
 
-function rationaleFor(recommendation: TradeSide | "hold", impact: OrderImpactPreview | undefined) {
-  if (recommendation === "hold") {
-    return "Expected open position stays inside the risk buffer.";
+function rationaleFor(
+  settlement: PeriodSettlement,
+  systemOutlookMw: number,
+  impact: OrderImpactPreview | undefined
+) {
+  if (!impact) {
+    return "The open position is too small to be worth a trade.";
   }
 
-  if (!impact?.accepted) {
-    return impact?.reason ?? "RDB liquidity is not executable for this candidate.";
+  if (!impact.accepted) {
+    return impact.reason;
   }
 
-  if (recommendation === "sell") {
-    return "Expected surplus can be reduced before gate closure.";
+  const system =
+    systemOutlookMw === 0 ? "balanced" : systemOutlookMw < 0 ? "short of energy" : "in surplus";
+  const position = settlement.imbalanceMwh > 0 ? "surplus" : "shortfall";
+
+  if (impact.pnlImpact <= 0) {
+    const helpsSystem = settlement.imbalanceMwh * systemOutlookMw < 0;
+
+    return helpsSystem
+      ? `The system is expected to be ${system}, so your ${position} should earn more at the imbalance price than in the market.`
+      : `The spread and fee cost more than the imbalance price is expected to take from your ${position}.`;
   }
 
-  return "Expected deficit can be covered before gate closure.";
+  return `The system is expected to be ${system}, so your ${position} would settle at a worse price than the market offers now.`;
 }
 
 export function buildDecisionCandidates(
@@ -360,13 +432,17 @@ export function buildDecisionCandidates(
   currentPeriod: number,
   horizonPeriods = 12
 ): DecisionCandidate[] {
-  const horizonEnd = Math.min(currentPeriod + horizonPeriods, scenario.periods.length - 1);
-  const candidates: DecisionCandidate[] = [];
-
   // Start past the gate: a candidate for a delivery that can no longer be
   // traded is advice the player cannot act on.
+  const firstOpenPeriod = currentPeriod + GATE_CLOSURE_LEAD_PERIODS + 1;
+  const horizonEnd = Math.min(
+    firstOpenPeriod + horizonPeriods - 1,
+    scenario.periods.length - 1
+  );
+  const candidates: DecisionCandidate[] = [];
+
   for (
-    let periodIndex = currentPeriod + GATE_CLOSURE_LEAD_PERIODS + 1;
+    let periodIndex = firstOpenPeriod;
     periodIndex <= horizonEnd;
     periodIndex += 1
   ) {
@@ -378,10 +454,16 @@ export function buildDecisionCandidates(
       currentPeriod,
       periodIndex
     );
-    const orderDraft = buildRecommendedDraft(scenario, currentPeriod, settlement);
-    const impact = orderDraft
-      ? buildOrderImpactPreview(scenario, contracts, trades, currentPeriod, orderDraft)
+    const closingDraft = buildRecommendedDraft(scenario, currentPeriod, settlement);
+    const closingImpact = closingDraft
+      ? buildOrderImpactPreview(scenario, contracts, trades, currentPeriod, closingDraft)
       : undefined;
+    // Closing is only advice when it is expected to pay after the spread and
+    // the fee. Otherwise the better call is to leave the position open.
+    const isWorthClosing = (closingImpact?.pnlImpact ?? 0) > 0;
+    const orderDraft = isWorthClosing ? closingDraft : undefined;
+    const impact = isWorthClosing ? closingImpact : undefined;
+    const { systemOutlookMw } = buildKnownPeriodView(scenario, currentPeriod, periodIndex);
     const recommendation = orderDraft?.side ?? "hold";
     const expectedPnlImpact = impact?.pnlImpact ?? 0;
     const expectedImbalanceReductionMwh = impact?.imbalanceReductionMwh ?? 0;
@@ -399,7 +481,8 @@ export function buildDecisionCandidates(
       recommendedLimitPrice: orderDraft?.limitPrice ?? 0,
       expectedPnlImpact,
       expectedImbalanceReductionMwh,
-      rationale: rationaleFor(recommendation, impact),
+      systemOutlookMw,
+      rationale: rationaleFor(settlement, systemOutlookMw, closingImpact),
       tone:
         expectedPnlImpact > 0 && expectedImbalanceReductionMwh > 0
           ? "positive"
@@ -413,17 +496,12 @@ export function buildDecisionCandidates(
   return candidates;
 }
 
+/** The most valuable trade on offer, or the nearest period when none pays. */
 export function pickBestDecisionCandidate(candidates: DecisionCandidate[]) {
   return (
     candidates
-      .filter((candidate) => candidate.orderDraft && candidate.expectedPnlImpact > 0)
-      .sort((left, right) => right.expectedPnlImpact - left.expectedPnlImpact)[0] ??
-    candidates
       .filter((candidate) => candidate.orderDraft)
-      .sort(
-        (left, right) =>
-          right.expectedImbalanceReductionMwh - left.expectedImbalanceReductionMwh
-      )[0] ??
+      .sort((left, right) => right.expectedPnlImpact - left.expectedPnlImpact)[0] ??
     candidates[0]
   );
 }
@@ -467,27 +545,19 @@ function insightCategory(
   manual?: AggregatedPeriodTrades,
   script?: AggregatedPeriodTrades
 ): StrategyDuelInsight["category"] {
-  if (!manual || !script) {
+  if (!manual) {
     return "missed-trade";
   }
 
-  if (manual.side && script.side && manual.side !== script.side) {
+  if (!script) {
+    return "extra-trade";
+  }
+
+  if (manual.side !== script.side) {
     return "wrong-side";
   }
 
-  if (
-    manual.submittedAtPeriod !== undefined &&
-    script.submittedAtPeriod !== undefined &&
-    manual.submittedAtPeriod > script.submittedAtPeriod + 1
-  ) {
-    return "too-late";
-  }
-
-  if (manual.volumeMwh > script.volumeMwh * 1.35) {
-    return "too-much-volume";
-  }
-
-  return "missed-trade";
+  return manual.volumeMwh > script.volumeMwh ? "too-much-volume" : "too-little-volume";
 }
 
 function insightCopy(
@@ -495,33 +565,37 @@ function insightCopy(
   manual?: AggregatedPeriodTrades,
   script?: AggregatedPeriodTrades
 ) {
-  if (category === "wrong-side") {
-    return {
-      title: "Wrong side",
-      description: `Manual ${manual?.side ?? "mixed"} vs script ${script?.side ?? "mixed"} in the same delivery period.`,
-    };
-  }
+  const manualVolume = `${round(manual?.volumeMwh ?? 0, 1)} MWh`;
+  const scriptVolume = `${round(script?.volumeMwh ?? 0, 1)} MWh`;
+  const scriptVerb = script?.side === "buy" ? "bought" : "sold";
 
-  if (category === "too-late") {
-    return {
-      title: "Too late",
-      description: "The script closed the exposure earlier before gate-closure pressure increased.",
-    };
+  switch (category) {
+    case "missed-trade":
+      return {
+        title: "Missed trade",
+        description: `The script ${scriptVerb} ${scriptVolume}. You left the position open.`,
+      };
+    case "extra-trade":
+      return {
+        title: "Trade that did not pay",
+        description: `You traded ${manualVolume}. The script left the position open.`,
+      };
+    case "wrong-side":
+      return {
+        title: "Opposite side",
+        description: `The script ${scriptVerb} ${scriptVolume} while you went the other way.`,
+      };
+    case "too-much-volume":
+      return {
+        title: "Too much volume",
+        description: `You traded ${manualVolume}, the script ${scriptVolume}.`,
+      };
+    case "too-little-volume":
+      return {
+        title: "Too little volume",
+        description: `You traded ${manualVolume}, the script ${scriptVolume}.`,
+      };
   }
-
-  if (category === "too-much-volume") {
-    return {
-      title: "Too much volume",
-      description: "Manual volume overshot the script hedge and left more PnL leakage.",
-    };
-  }
-
-  return {
-    title: "Missed trade",
-    description: script
-      ? `Script traded ${round(script.volumeMwh, 1)} MWh while manual left the period unmanaged.`
-      : "Manual book leaked PnL in a period the script handled better.",
-  };
 }
 
 export function buildStrategyDuelInsights(
@@ -559,14 +633,14 @@ export function buildStrategyDuelInsights(
       );
       const manualSettlement = buildExpectedSettlement(
         scenario,
-        contracts,
+        openingBook(contracts),
         [...setupTrades, ...manualPeriodTrades],
         currentPeriod,
         periodIndex
       );
       const scriptSettlement = buildExpectedSettlement(
         scenario,
-        contracts,
+        openingBook(contracts),
         [...setupTrades, ...scriptPeriodTrades],
         currentPeriod,
         periodIndex

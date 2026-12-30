@@ -13,9 +13,19 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Grid Balancing Tool",
+  metadataBase: new URL("https://grid-balancing-tool.vercel.app"),
+  title: {
+    default: "GridBalance, a power trading game",
+    template: "%s | GridBalance",
+  },
   description:
-    "Deterministic electricity portfolio balancing simulator with manual trading and algorithmic PnL comparison.",
+    "Keep the power grid in balance. Quick arcade rounds, a daily challenge and a full trading desk on a simulated Polish electricity market.",
+  openGraph: {
+    type: "website",
+    siteName: "GridBalance",
+    images: [{ url: "/screenshots/social.png", width: 1200, height: 630 }],
+  },
+  twitter: { card: "summary_large_image" },
 };
 
 export default function RootLayout({

@@ -53,7 +53,10 @@ const basePeriod: PeriodSnapshot = {
   intradayBid: 118,
   intradayAsk: 122,
   systemImbalanceMw: -180,
+  systemOutlookEarlyMw: -40,
+  systemOutlookLateMw: -120,
   balancingEnergyPrice: 300,
+  isPriceJump: false,
   imbalancePrice: 300,
   liquidityMwh: 30,
   weather: {
@@ -365,11 +368,9 @@ describe("grid balancing simulation", () => {
     const scenario = createScenario("sunny-negative");
     const periods = getTradablePeriods(scenario, 43);
 
-    // Intraday trading closes a period before delivery, so 44 — which begins
-    // the moment 43 ends — is already gated. The autopilot has always kept
-    // this margin; the human side used to be allowed to trade into it.
-    expect(periods[0].index).toBe(45);
-    expect(periods.every((period) => period.index > 44)).toBe(true);
+    // Trading closes 60 minutes before delivery, so 44, 45 and 46 are gated.
+    expect(periods[0].index).toBe(47);
+    expect(periods.every((period) => period.index > 46)).toBe(true);
   });
 
   it("settles surplus and deficit energy at one price, in both directions", () => {
@@ -499,15 +500,15 @@ describe("grid balancing simulation", () => {
         limitPrice: 110,
       },
       basePeriod,
-      10,
+      8,
       "manual",
       0
     );
 
     expect(rdnBlocked.accepted).toBe(false);
-    expect(rdnBlocked.reason).toMatch(/RDN is locked/);
+    expect(rdnBlocked.reason).toMatch(/day-ahead auction is over/);
     expect(blocked.accepted).toBe(false);
-    expect(blocked.reason).toMatch(/Gate closure/);
+    expect(blocked.reason).toMatch(/closed/);
     expect(accepted.accepted).toBe(true);
     expect(accepted.trade?.side).toBe("sell");
   });
@@ -524,7 +525,7 @@ describe("grid balancing simulation", () => {
         limitPrice: 500,
       },
       basePeriod,
-      10,
+      8,
       "manual",
       0
     );
@@ -557,7 +558,7 @@ describe("grid balancing simulation", () => {
         limitPrice: 500,
       },
       basePeriod,
-      10,
+      8,
       "manual",
       1
     );
@@ -570,7 +571,7 @@ describe("grid balancing simulation", () => {
         limitPrice: 100,
       },
       basePeriod,
-      10,
+      8,
       "manual",
       2
     );
@@ -583,7 +584,7 @@ describe("grid balancing simulation", () => {
         limitPrice: 500,
       },
       { ...basePeriod, liquidityMwh: 0 },
-      10,
+      8,
       "manual",
       3
     );
@@ -603,7 +604,7 @@ describe("grid balancing simulation", () => {
     expect(partialSell.trade?.volumeMwh).toBe(basePeriod.liquidityMwh);
     expect(partialSell.reason).toMatch(/Partial fill/);
     expect(noLiquidity.accepted).toBe(false);
-    expect(noLiquidity.reason).toMatch(/No executable RDB liquidity/);
+    expect(noLiquidity.reason).toMatch(/Nothing is left on offer/);
   });
 
   it("lets autopilot reduce absolute imbalance versus do-nothing", () => {
@@ -735,23 +736,16 @@ describe("grid balancing simulation", () => {
     expect(useSimulationStore.getState().currentPeriod).toBe(95);
     expect(useSimulationStore.getState().isClosed).toBe(true);
     expect(useSimulationStore.getState().isRunning).toBe(false);
-    expect(useSimulationStore.getState().activeView).toBe("replay");
-    expect(useSimulationStore.getState().mode).toBe("replay");
+    expect(useSimulationStore.getState().activeView).toBe("review");
 
     useSimulationStore.getState().resetScenario();
-    expect(useSimulationStore.getState().activeView).toBe("replay");
-    expect(useSimulationStore.getState().mode).toBe("replay");
-
-    useSimulationStore.getState().setMode("replay");
-    expect(useSimulationStore.getState().activeView).toBe("replay");
-
-    useSimulationStore.getState().setView("dashboard");
-    expect(useSimulationStore.getState().mode).toBe("manual");
+    expect(useSimulationStore.getState().activeView).toBe("trade");
+    expect(useSimulationStore.getState().currentPeriod).toBe(start);
   });
 
   it("applies scenario editor drafts by rebuilding the store state", () => {
     useSimulationStore.getState().setScenario("sunny-negative");
-    useSimulationStore.getState().setView("forecast");
+    useSimulationStore.getState().setView("scenario");
 
     const baseState = useSimulationStore.getState();
     const basePriceTape = baseState.scenario.periods.map((period) => period.rdnPrice);
@@ -781,7 +775,7 @@ describe("grid balancing simulation", () => {
     );
     expect(appliedState.currentPeriod).toBe(43);
     expect(appliedState.isClosed).toBe(false);
-    expect(appliedState.activeView).toBe("forecast");
+    expect(appliedState.activeView).toBe("scenario");
     expect(getScenarioSetupTrades(appliedState.trades).length).toBeGreaterThan(0);
 
     useSimulationStore.getState().resetScenarioConfig();
@@ -829,9 +823,7 @@ describe("grid balancing simulation", () => {
     const candidates = buildDecisionCandidates(scenario, contracts, trades, 43, 12);
     const best = pickBestDecisionCandidate(candidates);
 
-    // One fewer than the horizon: the first period inside the gate is no
-    // longer offered, because a recommendation you cannot trade is not advice.
-    expect(candidates).toHaveLength(11);
+    expect(candidates).toHaveLength(12);
     expect(candidates[0].periodIndex).toBeGreaterThan(43 + GATE_CLOSURE_LEAD_PERIODS);
     expect(best.orderDraft).toBeDefined();
     expect(best.periodIndex).toBeGreaterThan(43);
@@ -872,7 +864,7 @@ describe("grid balancing simulation", () => {
       periodIndex: best.periodIndex,
       side: best.recommendation,
     });
-    expect(entry.summary).toContain("MWh moved expected imbalance");
+    expect(entry.summary).toContain("expected open position went from");
     expect(entry.imbalanceReductionMwh).toBeGreaterThan(0);
     expect(trades.some((trade) => trade.actor === "manual")).toBe(false);
   });
@@ -1005,13 +997,13 @@ describe("grid balancing simulation", () => {
     expect(lessons).toContainEqual(
       expect.objectContaining({
         periodIndex: costliestLeak!.periodIndex,
-        title: "Costliest imbalance",
+        title: "Costliest open position",
       })
     );
     expect(lessons).toContainEqual(
       expect.objectContaining({
         periodIndex: largestBotEdge!.periodIndex,
-        title: "Largest missed edge",
+        title: "Biggest missed trade",
       })
     );
   });

@@ -1,14 +1,16 @@
+import { GATE_CLOSURE_LEAD_PERIODS } from "./markets";
 import type {
   Contract,
   ContractSettlement,
   ContractTemplate,
   PeriodSnapshot,
+  Scenario,
 } from "./types";
 
 export const CONTRACT_TEMPLATES: ContractTemplate[] = [
   {
     templateId: "ppa-pv-pay-as-produced",
-    name: "PV PPA pay-as-produced",
+    name: "Wind and solar output",
     type: "ppa-pay-as-produced",
     side: "buy",
     counterparty: "Renewable SPV",
@@ -23,12 +25,12 @@ export const CONTRACT_TEMPLATES: ContractTemplate[] = [
     settlementRule: "Actual metered generation settles at fixed PPA price.",
     serviceFeePerMwh: 2.5,
     rationale:
-      "Adds renewable volume and imbalance risk, especially when PV forecast misses cloud ramps.",
-    risk: "Long surplus risk during low or negative price periods.",
+      "Buys whatever the wind and solar plants produce, so every forecast miss lands in the book.",
+    risk: "It tends to leave you with too much when prices are lowest.",
   },
   {
     templateId: "industrial-retail-load",
-    name: "Industrial retail supply",
+    name: "Factory supply",
     type: "retail-load",
     side: "sell",
     counterparty: "Industrial LoadCo",
@@ -43,12 +45,12 @@ export const CONTRACT_TEMPLATES: ContractTemplate[] = [
     settlementRule: "Actual consumption settles spot plus supply margin.",
     serviceFeePerMwh: 1.8,
     rationale:
-      "Creates natural demand against OZE but load forecast errors can make the book short.",
-    risk: "Short exposure during evening peaks and colder-than-forecast periods.",
+      "Uses up much of the wind and solar you buy.",
+    risk: "Cold evenings can leave you short.",
   },
   {
     templateId: "base-forward-buy",
-    name: "BASE forward hedge",
+    name: "Flat block, all day",
     type: "forward-otc",
     side: "buy",
     counterparty: "OTC Trader",
@@ -62,17 +64,17 @@ export const CONTRACT_TEMPLATES: ContractTemplate[] = [
     penaltyRule: "Firm nomination; no shape optionality.",
     settlementRule: "Fixed BASE energy profile.",
     serviceFeePerMwh: 0,
-    rationale: "Stabilizes a structurally short book across the whole day.",
-    risk: "Can become excess supply in midday PV oversupply scenarios.",
+    rationale: "Adds the same volume to every quarter of the day.",
+    risk: "At noon on a sunny day it is energy you do not need.",
   },
   {
     templateId: "peak-shaped-sell",
-    name: "PEAK shaped sell",
+    name: "Daytime block sale",
     type: "shaped-profile",
     side: "sell",
     counterparty: "Utility Buyer",
     deliveryStart: 28,
-    deliveryEnd: 84,
+    deliveryEnd: 87,
     granularity: "hourly",
     volumeFormula: { kind: "fixed", mwh: 8.5, peakOnly: true },
     priceFormula: { kind: "fixed", plnPerMwh: 466 },
@@ -81,12 +83,12 @@ export const CONTRACT_TEMPLATES: ContractTemplate[] = [
     penaltyRule: "Firm shape; missing volume is settled at imbalance.",
     settlementRule: "Peak-hours shaped delivery.",
     serviceFeePerMwh: 0,
-    rationale: "Monetizes high-price hours when generation and hedges cover load.",
-    risk: "Dangerous if wind fades or evening load is underestimated.",
+    rationale: "Sells 8.5 MWh every quarter from 07:00 to 22:00 at a fixed price.",
+    risk: "It leaves you short if the wind drops or the evening is busier than planned.",
   },
   {
     templateId: "swing-flex-buy",
-    name: "Flexible swing buy",
+    name: "Evening top-up",
     type: "flexible-swing",
     side: "buy",
     counterparty: "Flex Provider",
@@ -100,8 +102,8 @@ export const CONTRACT_TEMPLATES: ContractTemplate[] = [
     penaltyRule: "Nominations outside min/max are clipped and charged at premium.",
     settlementRule: "Nominated flexible profile within min/max band.",
     serviceFeePerMwh: -1.2,
-    rationale: "Buys optionality against short evening periods.",
-    risk: "Premium erodes PnL when the book is already balanced.",
+    rationale: "Buys 5 MWh every quarter from midday until late evening.",
+    risk: "You pay a premium for it, and it adds a surplus if you are already balanced.",
   },
 ];
 
@@ -134,6 +136,54 @@ export function createContractFromTemplate(
     ...template,
     id: `${template.templateId}-${suffix}`,
     signedAtPeriod,
+  };
+}
+
+/** Margin the counterparty keeps on a contract priced during the day. */
+const INTRADAY_DEALER_MARGIN_PLN_MWH = 6;
+
+/**
+ * A template as it can be signed at `currentPeriod`: it delivers only from the
+ * first period whose gate is still open, at the volume-weighted day-ahead price
+ * of what is left to deliver, plus or minus the dealer's margin.
+ *
+ * Returns null once nothing is left to deliver.
+ */
+export function offerContract(
+  templateId: string,
+  suffix: string,
+  scenario: Scenario,
+  currentPeriod: number
+): Contract | null {
+  const contract = createContractFromTemplate(templateId, suffix, currentPeriod);
+  const deliveryStart = Math.max(
+    contract.deliveryStart,
+    currentPeriod + GATE_CLOSURE_LEAD_PERIODS + 1
+  );
+  const remaining = { ...contract, deliveryStart };
+  let volumeMwh = 0;
+  let value = 0;
+
+  for (const period of scenario.periods) {
+    const periodVolume = evaluateContractVolume(remaining, period, "forecast");
+    volumeMwh += periodVolume;
+    value += periodVolume * period.rdnPrice;
+  }
+
+  if (volumeMwh === 0) {
+    return null;
+  }
+
+  const margin =
+    contract.side === "buy" ? INTRADAY_DEALER_MARGIN_PLN_MWH : -INTRADAY_DEALER_MARGIN_PLN_MWH;
+
+  return {
+    ...remaining,
+    serviceFeePerMwh: 0,
+    priceFormula:
+      contract.priceFormula.kind === "fixed"
+        ? { kind: "fixed", plnPerMwh: Math.round(value / volumeMwh + margin) }
+        : { kind: "spot-indexed", premium: margin },
   };
 }
 
@@ -237,4 +287,9 @@ export function settleContractsForPeriod(
       pnl: 0,
     }
   );
+}
+
+/** The book without anything the player signed during the day. */
+export function openingBook(contracts: Contract[]): Contract[] {
+  return contracts.filter((contract) => contract.signedAtPeriod < 0);
 }
